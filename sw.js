@@ -9,7 +9,7 @@
  * - Ladrilhos de mapa (outras origens) seguem direto para a rede. O antigo pacote offline de
  *   satélite foi removido (spec 07 / Q9): no campo sem sinal valem as estradas e casas em vetor.
  */
-const VERSAO = 31;
+const VERSAO = 32;
 const PREFIXO_CACHE = "territorios-pwa-shell-";
 const PREFIXO_PACOTE_ANTIGO = "territorios-tiles-";   // caches do pacote de satélite removido: apagados na ativação
 const CACHE_NAME = `${PREFIXO_CACHE}v${VERSAO}`;
@@ -22,10 +22,12 @@ const STATIC_ASSETS = [
   `./css/styles.css?v=${VERSAO}`,
   "./vendor/leaflet-1.9.4/leaflet.css",
   "./vendor/leaflet-1.9.4/leaflet.js",
+  "./vendor/leaflet-1.9.4/images/layers.png",
+  "./vendor/leaflet-1.9.4/images/layers-2x.png",
   "./vendor/qrcode-generator-1.4.4/qrcode.js",
   `./js/geo.js?v=${VERSAO}`,
   `./quadras.geojson?v=${VERSAO}`,
-  `./vias-rurais.geojson?v=${VERSAO}`,
+  `./vias.geojson?v=${VERSAO}`,
   `./js/frame-guard.js?v=${VERSAO}`,
   `./js/utils.js?v=${VERSAO}`,
   `./js/api.js?v=${VERSAO}`,
@@ -37,21 +39,36 @@ const STATIC_ASSETS = [
   `./js/app.js?v=${VERSAO}`,
   "./assets/icon.svg",
   "./assets/icon-192.png",
-  "./assets/icon-512.png"
+  "./assets/icon-512.png",
+  "./assets/apple-touch-icon.png",
+  "./assets/fonts/inter-latin-var.woff2"
 ];
 
+/**
+ * Instalação atômica (spec 09 / L9): se QUALQUER arquivo da casca falhar (sem rede, sinal fraco,
+ * resposta de erro), a instalação inteira é rejeitada. O service worker anterior continua no
+ * controle com o cache completo dele, e o navegador tenta instalar de novo na próxima abertura.
+ * O cache desta versão, incompleto, é apagado para não sobrar pela metade.
+ */
 self.addEventListener("install", event => {
-  self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then(async cache => {
+      const falhas = [];
       for (const assetUrl of STATIC_ASSETS) {
         try {
           const response = await fetch(new Request(assetUrl, { cache: "reload" }));
-          if (response && response.ok) {
-            await cache.put(assetUrl, response);
-          }
-        } catch (e) {}
+          if (!response || !response.ok) throw new Error(`HTTP ${response ? response.status : "?"}`);
+          await cache.put(assetUrl, response);
+        } catch (e) {
+          falhas.push(assetUrl);
+        }
       }
+      if (falhas.length) {
+        await caches.delete(CACHE_NAME);
+        throw new Error(`Instalação incompleta (${falhas.length} arquivo(s) sem download): ${falhas.join(", ")}`);
+      }
+      // Só toma o lugar da versão anterior depois de guardar a casca inteira
+      return self.skipWaiting();
     })
   );
 });
@@ -115,7 +132,7 @@ self.addEventListener("fetch", event => {
     return;
   }
 
-  // Outras origens (ladrilhos OSM/Esri, fontes): seguem direto para a rede, com o cache HTTP
+  // Outras origens (ladrilhos OSM/Esri): seguem direto para a rede, com o cache HTTP
   // normal do navegador
   if (url.origin !== self.location.origin) return;
 

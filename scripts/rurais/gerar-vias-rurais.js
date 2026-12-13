@@ -1,19 +1,24 @@
 #!/usr/bin/env node
 /**
- * Gera vias-rurais.geojson: estradas do OpenStreetMap (asfalto, estradas municipais de terra,
- * acessos e carreadores) recortadas pelos territórios rurais, para o mapa do cartão funcionar
- * sem internet (spec 07, fase 1). O arquivo é estático, versionado e entra no cache do
- * service worker como quadras.geojson.
+ * Gera vias.geojson: ruas e estradas do OpenStreetMap (asfalto, ruas da cidade, estradas
+ * municipais de terra, acessos e carreadores) em volta de TODOS os territórios, para o mapa do
+ * cartão e o mapa geral funcionarem sem internet (spec 07, fase 1; spec 09 / Q1). O arquivo é
+ * estático, versionado e entra no cache do service worker como quadras.geojson.
  *
  * Uso (na raiz do projeto, Node 18+; sem dependências):
- *   node scripts/rurais/gerar-vias-rurais.js              gera/atualiza vias-rurais.geojson
+ *   node scripts/rurais/gerar-vias-rurais.js --todos      gera/atualiza vias.geojson (arquivo do app)
  *   node scripts/rurais/gerar-vias-rurais.js --ajuda      lista as opções
+ *
+ * Com --todos, cada trecho entra UMA vez (sem território nem cópia por vizinho): o app desenha
+ * os trechos da área visível e decide o estilo pelo tipo do território (rural/urbano). Sem
+ * --todos, o modo antigo da spec 07 (uma cópia por território rural, propriedade NUM_TERR)
+ * continua disponível só para análise, com --saida= ou --sem-gravar.
  *
  * Só atributos públicos do OSM vão para o arquivo: classe da via (h), nome ou referência (n)
  * e superfície (s). Licença: ODbL — crédito "© OpenStreetMap contributors".
  *
  * Privacidade: a única informação enviada à Overpass API é a caixa delimitadora dos territórios
- * rurais e o filtro de `highway`. A resposta fica em cache local (scripts/rurais/.cache/, fora do
+ * e o filtro de `highway`. A resposta fica em cache local (scripts/rurais/.cache/, fora do
  * versionamento) e só é baixada de novo com --atualizar-osm. Nenhum dado de residência entra aqui.
  */
 "use strict";
@@ -27,7 +32,8 @@ const RAIZ = path.resolve(__dirname, "..", "..");
 
 const PADROES = {
   territorios: path.join(RAIZ, "territorios_nortpb.geojson"),
-  saida: path.join(RAIZ, "vias-rurais.geojson"),
+  saida: "",        // padrão: vias.geojson com --todos; o modo antigo exige --saida
+  saidaTodos: path.join(RAIZ, "vias.geojson"),
   cache: path.join(__dirname, ".cache"),
   // Mesma regra do gerador de quadras: acima desta área o território é rural
   areaMaxUrbanoHa: 60,
@@ -36,6 +42,7 @@ const PADROES = {
   passoM: 40,        // densificação antes do recorte (segmentos longos que só cruzam a área)
   semGravar: false,
   atualizarOsm: false,
+  todos: false,
   urbanos: new Set(),
   rurais: new Set()
 };
@@ -47,17 +54,20 @@ const CLASSES_VIA = ["motorway", "trunk", "primary", "secondary", "tertiary", "m
 const ORDEM_CLASSE = new Map(CLASSES_VIA.map((c, i) => [c, i]));
 
 const AJUDA = `
-Gera vias-rurais.geojson com as estradas do OpenStreetMap dentro dos territórios rurais.
+Gera vias.geojson com as ruas e estradas do OpenStreetMap em volta dos territórios.
 
+  --todos                      todos os territórios, cada trecho uma vez (arquivo do app: vias.geojson)
   --atualizar-osm              baixa as vias de novo (ignora o cache local)
   --sem-gravar                 só calcula e mostra o resumo
   --margem=300                 metros além do contorno que também entram
   --tolerancia=3               simplificação das linhas, em metros
+  --territorios=arquivo        geojson dos territórios (padrão: territorios_nortpb.geojson)
+  --saida=arquivo              arquivo gerado (padrão com --todos: vias.geojson)
+
+Modo antigo (spec 07, sem --todos; só para análise, exige --saida ou --sem-gravar):
   --area-max-urbano-ha=60      limite de área para tratar um território como urbano
   --rurais=46,50               força territórios a terem vias (mesmo abaixo do limite de área)
   --urbanos=58,90              força territórios a ficarem sem vias
-  --territorios=arquivo        geojson dos territórios (padrão: territorios_nortpb.geojson)
-  --saida=arquivo              arquivo gerado (padrão: vias-rurais.geojson)
 `;
 
 function lerArgumentos(argv) {
@@ -66,6 +76,7 @@ function lerArgumentos(argv) {
     const [chave, valor] = a.includes("=") ? [a.slice(0, a.indexOf("=")), a.slice(a.indexOf("=") + 1)] : [a, ""];
     const lista = () => valor.split(",").map(Number).filter(Number.isFinite);
     if (chave === "--atualizar-osm") op.atualizarOsm = true;
+    else if (chave === "--todos") op.todos = true;
     else if (chave === "--sem-gravar") op.semGravar = true;
     else if (chave === "--margem") op.margemM = Number(valor);
     else if (chave === "--tolerancia") op.toleranciaM = Number(valor);
@@ -193,12 +204,7 @@ function gerarFeatures(osm, rurais, op = {}) {
   const passo = op.passoM || PADROES.passoM;
   if (!rurais.length) return [];
 
-  const caixaGeral = caixaDe(rurais.flatMap(t => t.partes.map(p => p[0])).flat());
-  const proj = Geo.criarProjecao((caixaGeral[1] + caixaGeral[3]) / 2, (caixaGeral[0] + caixaGeral[2]) / 2);
-  const territoriosXY = rurais.map(t => {
-    const partesXY = t.partes.map(parte => parte.map(anel => anel.map(c => proj.paraXY(c[1], c[0]))));
-    return { numero: t.numero, partesXY, caixa: caixaDe(partesXY.map(p => p[0]).flat()) };
-  });
+  const { proj, territoriosXY } = prepararTerritorios(rurais);
 
   const itens = [];
   for (const via of osm.elements || []) {
@@ -209,13 +215,7 @@ function gerarFeatures(osm, rurais, op = {}) {
     for (const t of territoriosXY) {
       if (!caixasSeTocam(caixaVia, t.caixa, margem)) continue;
       for (const trecho of recortarLinha(pts, t.partesXY, margem, passo)) {
-        const coords = [];
-        for (const p of simplificarLinha(trecho, tol)) {
-          const [lat, lng] = proj.paraLatLng(p[0], p[1]);
-          const c = [Number(lng.toFixed(5)), Number(lat.toFixed(5))];
-          const u = coords[coords.length - 1];
-          if (!u || u[0] !== c[0] || u[1] !== c[1]) coords.push(c);
-        }
+        const coords = coordenadasDoTrecho(trecho, proj, tol);
         if (coords.length < 2) continue;
         itens.push({ numero: t.numero, ordem: ORDEM_CLASSE.get(props.h), id: Number(via.id) || 0, coords, props });
       }
@@ -229,11 +229,80 @@ function gerarFeatures(osm, rurais, op = {}) {
   }));
 }
 
+/** Projeção local e geometria em metros de cada território (com a caixa, para descartar rápido). */
+function prepararTerritorios(territorios) {
+  const caixaGeral = caixaDe(territorios.flatMap(t => t.partes.map(p => p[0])).flat());
+  const proj = Geo.criarProjecao((caixaGeral[1] + caixaGeral[3]) / 2, (caixaGeral[0] + caixaGeral[2]) / 2);
+  const territoriosXY = territorios.map(t => {
+    const partesXY = t.partes.map(parte => parte.map(anel => anel.map(c => proj.paraXY(c[1], c[0]))));
+    return { numero: t.numero, partesXY, caixa: caixaDe(partesXY.map(p => p[0]).flat()) };
+  });
+  return { proj, territoriosXY };
+}
+
+/** Simplifica um trecho em metros e devolve as coordenadas [lng, lat] com 5 casas (sem repetidas). */
+function coordenadasDoTrecho(trecho, proj, tol) {
+  const coords = [];
+  for (const p of simplificarLinha(trecho, tol)) {
+    const [lat, lng] = proj.paraLatLng(p[0], p[1]);
+    const c = [Number(lng.toFixed(5)), Number(lat.toFixed(5))];
+    const u = coords[coords.length - 1];
+    if (!u || u[0] !== c[0] || u[1] !== c[1]) coords.push(c);
+  }
+  return coords;
+}
+
+/**
+ * Spec 09 / Q1: recorta as vias do OSM pela UNIÃO de todos os territórios (+ margem) e grava
+ * cada trecho uma vez. Uma via que passa por dois territórios vizinhos não é mais repetida:
+ * o ponto entra se estiver perto de qualquer território próximo da via. Trechos com a mesma
+ * geometria e os mesmos atributos (vias duplicadas no OSM) também ficam só uma vez.
+ * @param territorios [{ numero, partes }] em [lng, lat] (todos, sem classificar)
+ * @returns features GeoJSON (LineString) com { h, n?, s? }, ordenadas por classe e id da via
+ */
+function gerarFeaturesTodos(osm, territorios, op = {}) {
+  const margem = op.margemM !== undefined ? op.margemM : PADROES.margemM;
+  const tol = op.toleranciaM !== undefined ? op.toleranciaM : PADROES.toleranciaM;
+  const passo = op.passoM || PADROES.passoM;
+  if (!territorios.length) return [];
+  const { proj, territoriosXY } = prepararTerritorios(territorios);
+
+  const itens = [];
+  const vistos = new Set();
+  for (const via of osm.elements || []) {
+    if (!viaAceita(via)) continue;
+    const pts = via.geometry.map(g => proj.paraXY(g.lat, g.lon));
+    const caixaVia = caixaDe(pts);
+    // Partes de todos os territórios perto da via: o recorte usa a maior distância entre elas
+    const partesProximas = [];
+    for (const t of territoriosXY) {
+      if (caixasSeTocam(caixaVia, t.caixa, margem)) partesProximas.push(...t.partesXY);
+    }
+    if (!partesProximas.length) continue;
+    const props = atributosVia(via.tags);
+    for (const trecho of recortarLinha(pts, partesProximas, margem, passo)) {
+      const coords = coordenadasDoTrecho(trecho, proj, tol);
+      if (coords.length < 2) continue;
+      const chave = JSON.stringify([props, coords]);
+      const chaveInversa = JSON.stringify([props, coords.slice().reverse()]);
+      if (vistos.has(chave) || vistos.has(chaveInversa)) continue;
+      vistos.add(chave);
+      itens.push({ ordem: ORDEM_CLASSE.get(props.h), id: Number(via.id) || 0, coords, props });
+    }
+  }
+  itens.sort((a, b) => a.ordem - b.ordem || a.id - b.id);
+  return itens.map(i => ({
+    type: "Feature",
+    properties: Object.assign({}, i.props),
+    geometry: { type: "LineString", coordinates: i.coords }
+  }));
+}
+
 /** Texto do arquivo: uma feature por linha (diff legível, como quadras.geojson). */
-function serializar(features, dataOsm) {
+function serializar(features, dataOsm, nome = "vias") {
   const cabecalho = {
     type: "FeatureCollection",
-    name: "vias-rurais",
+    name: nome,
     crs: { type: "name", properties: { name: "urn:ogc:def:crs:OGC:1.3:CRS84" } },
     fonte: "© OpenStreetMap contributors (ODbL) — gerado por scripts/rurais/gerar-vias-rurais.js",
     dadosOsm: dataOsm || ""
@@ -255,6 +324,9 @@ function comprimentoKm(coords) {
 async function principal() {
   const op = lerArgumentos(process.argv.slice(2));
   if (op.ajuda) { console.log(AJUDA); return; }
+
+  if (op.todos) return gerarArquivoTodos(op);
+  if (!op.saida && !op.semGravar) throw new Error("O app usa vias.geojson: rode com --todos. O modo antigo (só rurais) exige --saida=arquivo ou --sem-gravar.");
 
   const territorios = Osm.classificarPorArea(Osm.carregarTerritorios(op.territorios), op);
   const rurais = territorios.filter(t => !t.urbano);
@@ -287,9 +359,41 @@ async function principal() {
 
   if (!op.semGravar) {
     const dataOsm = (osm.osm3s && osm.osm3s.timestamp_osm_base) || osm._baixadoEm || "";
-    const texto = serializar(features, dataOsm);
+    const texto = serializar(features, dataOsm, "vias-rurais");
     fs.writeFileSync(op.saida, texto);
     console.log(`\nGravado: ${op.saida} (${features.length} trechos, ${(texto.length / 1024).toFixed(0)} KB)`);
+  }
+}
+
+/** --todos: vias.geojson com todos os territórios, cada trecho uma vez (spec 09 / Q1). */
+async function gerarArquivoTodos(op) {
+  const territorios = Osm.carregarTerritorios(op.territorios);
+  if (!territorios.length) throw new Error("Nenhum território encontrado.");
+  console.log(`Territórios: ${territorios.length} (todos, sem classificar rural/urbano)`);
+
+  // Mesmo prefixo de cache do modo antigo: a caixa de todos os territórios coincide com a dos
+  // rurais, então o download já guardado é reaproveitado
+  const caixa = Osm.caixaDosTerritorios(territorios, 0.005);
+  console.log(`Caixa enviada à Overpass (S,O,N,L): ${caixa.join(", ")}`);
+  const osm = await Osm.baixarMalhaViaria(caixa, {
+    tipos: CLASSES_VIA, cache: op.cache, atualizarOsm: op.atualizarOsm, prefixo: "vias-rurais",
+    agente: "gerar-vias-rurais/1.0 (script offline)"
+  });
+
+  const t0 = Date.now();
+  const features = gerarFeaturesTodos(osm, territorios, op);
+  console.log(`Recorte: ${features.length} trechos (cada um uma vez) em ${Date.now() - t0} ms.`);
+  const porClasse = new Map();
+  for (const f of features) porClasse.set(f.properties.h, (porClasse.get(f.properties.h) || 0) + comprimentoKm(f.geometry.coordinates));
+  console.log("km por classe: " + CLASSES_VIA.filter(c => porClasse.has(c)).map(c => `${c} ${porClasse.get(c).toFixed(0)}`).join(" · "));
+
+  if (!op.semGravar) {
+    const dataOsm = (osm.osm3s && osm.osm3s.timestamp_osm_base) || osm._baixadoEm || "";
+    const texto = serializar(features, dataOsm, "vias");
+    const saida = op.saida || op.saidaTodos;
+    fs.writeFileSync(saida, texto);
+    const gzip = require("zlib").gzipSync(Buffer.from(texto)).length;
+    console.log(`\nGravado: ${saida} (${features.length} trechos, ${(Buffer.byteLength(texto) / 1024).toFixed(0)} KB, ${(gzip / 1024).toFixed(0)} KB com gzip)`);
   }
 }
 
@@ -297,4 +401,4 @@ if (require.main === module) {
   principal().catch(e => { console.error("ERRO: " + e.message); process.exit(1); });
 }
 
-module.exports = { CLASSES_VIA, densificar, simplificarLinha, recortarLinha, atributosVia, viaAceita, gerarFeatures, serializar };
+module.exports = { CLASSES_VIA, densificar, simplificarLinha, recortarLinha, atributosVia, viaAceita, gerarFeatures, gerarFeaturesTodos, serializar };

@@ -11,8 +11,13 @@ const App = {
   territorios: [],
   usuariosAdmin: [],
   territoriosSelecionados: new Set(),
-  modoLocal: false,                       // sem rede e sem sessão: só os cartões do retrato local
-  DIAS_MODO_LOCAL: 30,                    // validade do retrato para abrir em modo local
+  modoLocal: false,                       // sem sessão: trabalha com os dados do aparelho e guarda as marcações na fila
+  DIAS_MODO_LOCAL: 30,                    // validade do retrato para abrir em modo local (aparelho sem rede)
+  JANELA_ABRIR_SEM_INTERNET_MIN: 60,      // spec 09 / Q3: "Abrir sem internet" só até 1 h depois da última confirmação do servidor
+  ESPERA_BOTAO_GOOGLE_MS: 8000,           // sem o botão do Google neste tempo, oferece "Abrir sem internet"
+  _origemModoLocal: "",                   // "retrato" (aparelho sem rede) | "forcado" (botão Abrir sem internet) | "sessao" (sessão venceu com o app aberto)
+  _conexaoVoltou: false,                  // evento "online" recebido durante o modo local
+  _confirmadoEm: 0,                       // última resposta válida do servidor (login ou sincronização), gravada no retrato
   _versaoListagem: "",                    // versão da última listagem aplicada (devolvida ao servidor em versaoConhecida)
   _pendentesPorChave: {},                 // escritas de progresso em andamento, por prédio/território
   _seriePorChave: {},
@@ -32,9 +37,7 @@ const App = {
       this.tentarModoLocal();
     }
 
-    window.addEventListener("sessao-expirada", () => {
-      this.sairParaTelaLogin("Sua sessão expirou. Por favor, entre novamente com sua conta Google.");
-    });
+    window.addEventListener("sessao-expirada", () => this.aoExpirarSessao());
 
     // Spec 07 / Q9: o pacote de satélite foi removido; apaga o registro antigo, se existir
     Armazenamento.remover("pacotes").catch(() => {});
@@ -42,7 +45,10 @@ const App = {
     // Conexão e fila de escritas pendentes
     FilaEscrita.definirOuvinte(() => this.atualizarFaixasConexao());
     window.addEventListener("online", () => this.aoVoltarConexao());
-    window.addEventListener("offline", () => this.atualizarFaixasConexao());
+    window.addEventListener("offline", () => {
+      this._conexaoVoltou = false;
+      this.atualizarFaixasConexao();
+    });
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && this.usuarioAtual && !this.modoLocal) this.enviarFilaPendente();
     });
@@ -55,25 +61,40 @@ const App = {
   },
 
   /**
-   * Modo somente local: aparelho sem rede e sem sessão (ex.: app reaberto em campo). Mostra só os
-   * cartões que estavam com o último usuário deste aparelho, a partir do retrato salvo, e guarda
-   * as marcações na fila. Nada é pedido ao servidor; ao voltar a conexão, o login é exigido.
+   * Modo somente local: sem sessão (ex.: app reaberto em campo). Mostra só os cartões que estavam
+   * com o último usuário deste aparelho, a partir do retrato salvo, e guarda as marcações na fila.
+   * Nada é pedido ao servidor; para enviar as marcações, o login é exigido.
+   *
+   * - Sem opções: só com o aparelho sem rede (navigator.onLine === false) e retrato de até
+   *   DIAS_MODO_LOCAL dias (caminho anterior à spec 09, sem mudança).
+   * - { forcar: true }: botão "Abrir sem internet" (sinal fraco com o aparelho "online"). Só se o
+   *   servidor confirmou o app na última hora (spec 09 / Q3; ver podeAbrirSemInternet).
+   * Devolve true se entrou no modo local.
    */
-  async tentarModoLocal() {
-    if (navigator.onLine !== false) return;
+  async tentarModoLocal(opcoes) {
+    const forcar = Boolean(opcoes && opcoes.forcar);
+    if (!forcar && navigator.onLine !== false) return false;
     try {
       const [retrato, geometria] = await Promise.all([Armazenamento.ler("retrato"), Armazenamento.ler("geometria")]);
-      const recente = retrato && Date.now() - Number(retrato.salvoEm || 0) < this.DIAS_MODO_LOCAL * 86400000;
-      if (!recente || !retrato.usuario || !Array.isArray(retrato.territorios)) return;
-      if (this.usuarioAtual || navigator.onLine !== false) return;   // logou ou a rede voltou enquanto lia
+      if (!retrato || !retrato.usuario || !Array.isArray(retrato.territorios)) return false;
+      if (forcar) {
+        if (!this.podeAbrirSemInternet(retrato)) return false;
+      } else {
+        const recente = Date.now() - Number(retrato.salvoEm || 0) < this.DIAS_MODO_LOCAL * 86400000;
+        if (!recente) return false;
+      }
+      if (this.usuarioAtual) return false;                          // logou enquanto lia
+      if (!forcar && navigator.onLine !== false) return false;     // a rede voltou enquanto lia
 
       const wkts = (geometria && geometria.wkts) || {};
       const meus = retrato.territorios
         .filter(t => t.emMinhaPosse)
         .map(t => Object.assign({}, t, { wkt: wkts[String(t.numero)] || "" }));
-      if (!meus.length) return;
+      if (!meus.length) return false;
 
       this.modoLocal = true;
+      this._origemModoLocal = forcar ? "forcado" : "retrato";
+      this._conexaoVoltou = false;
       this.usuarioAtual = retrato.usuario;
       this._geometria = { versao: String((geometria && geometria.versao) || ""), wkts };
       this._geometriaSalva = this._geometria.versao;
@@ -81,20 +102,86 @@ const App = {
       this.aplicarListaTerritoriosServidor(meus);
       this.alternarAba("tab-meus");
       this.atualizarFaixasConexao();
+      return true;
     } catch (e) {
       // Sem retrato utilizável: permanece na tela de login
+      return false;
     }
   },
 
-  /** A rede voltou: sai do modo local (o login é exigido) ou envia o que ficou na fila. */
+  /**
+   * Spec 09 / Q3: "Abrir sem internet" vale só se o servidor confirmou o app (login ou
+   * sincronização) há no máximo JANELA_ABRIR_SEM_INTERNET_MIN minutos e há cartão com o usuário.
+   * Data de confirmação no futuro (relógio adiantado/atrasado) não vale.
+   */
+  podeAbrirSemInternet(retrato, agora = Date.now()) {
+    if (!retrato || !retrato.usuario || !Array.isArray(retrato.territorios)) return false;
+    const desde = agora - Number(retrato.confirmadoEm || 0);
+    if (!(desde >= 0 && desde <= this.JANELA_ABRIR_SEM_INTERNET_MIN * 60000)) return false;
+    return retrato.territorios.some(t => t && t.emMinhaPosse);
+  },
+
+  /**
+   * Sessão vencida ou recusada (401). Spec 09 / Q3: com o app aberto e os cartões na tela, NÃO
+   * vai para o login: passa ao modo local com os dados que já estão na tela (sem limite de
+   * tempo) e as marcações vão para a fila. A faixa "Entrar" leva ao login quando a pessoa quiser.
+   */
+  aoExpirarSessao() {
+    if (this.modoLocal) return;   // já está sem sessão, trabalhando com os dados do aparelho
+    if (this.usuarioAtual && this.territorios.length) {
+      ApiClient.limparSessaoLocal();
+      this.modoLocal = true;
+      this._origemModoLocal = "sessao";
+      this._conexaoVoltou = false;
+      this.atualizarFaixasConexao();
+      return;
+    }
+    this.sairParaTelaLogin("Sua sessão expirou. Por favor, entre novamente com sua conta Google.");
+  },
+
+  /**
+   * A rede voltou. No modo local, só mostra a faixa "Conexão voltou — entrar" (não recarrega
+   * nem interrompe a visita); fora dele, envia o que ficou na fila.
+   */
   aoVoltarConexao() {
     if (this.modoLocal) {
-      // O botão do Google não carregou sem rede: recarregar leva à tela de login já funcional
-      location.reload();
+      this._conexaoVoltou = true;
+      this.atualizarFaixasConexao();
       return;
     }
     this.atualizarFaixasConexao();
     if (this.usuarioAtual) this.enviarFilaPendente().then(r => { if (r && r.enviados) this.sincronizarDados({ silencioso: true }); });
+  },
+
+  /**
+   * Botão "Entrar" da faixa de reconexão: guarda o retrato e vai para o login. As marcações da
+   * fila continuam no aparelho e sobem depois do login (sincronizarDados envia a fila antes).
+   */
+  async entrarDeNovo() {
+    clearTimeout(this._temporizadorRetrato);
+    try { await this.salvarRetratoLocal(); } catch (e) {}
+    // A lista volta do retrato completo depois do login (no modo local a tela tinha só os seus cartões)
+    this.territorios = [];
+    // Sem o script do Google (não carregou sem rede), só recarregando aparece o botão de login
+    if (!(window.google && window.google.accounts && window.google.accounts.id)) {
+      location.reload();
+      return;
+    }
+    if (typeof MapaTerritorios !== "undefined" && MapaTerritorios.fecharModalTerritorio) MapaTerritorios.fecharModalTerritorio();
+    this.modoLocal = false;
+    this._origemModoLocal = "";
+    this._conexaoVoltou = false;
+    this.sairParaTelaLogin("");
+    this.atualizarFaixasConexao();
+  },
+
+  /** Texto da faixa de reconexão (modo local com o aparelho "online"), ou "" para escondê-la. */
+  textoFaixaReconexao() {
+    if (!this.modoLocal || navigator.onLine === false) return "";
+    if (this._conexaoVoltou) return "Conexão voltou. Entre para enviar as marcações guardadas e atualizar os cartões.";
+    if (this._origemModoLocal === "sessao") return "Sessão encerrada: os cartões continuam na tela e as marcações ficam guardadas até você entrar de novo.";
+    if (this._origemModoLocal === "forcado") return "Aberto sem internet: as marcações ficam guardadas até você entrar com a internet funcionando.";
+    return "";
   },
 
   /** Envia a fila do aparelho (se houver) e avisa o resultado. */
@@ -109,16 +196,26 @@ const App = {
   },
 
   avisarGuardadoNoAparelho() {
-    Utils.mostrarToast("Sem conexão: salvo no aparelho. Será enviado quando a internet voltar.", "aviso");
+    Utils.mostrarToast(this.modoLocal
+      ? "Salvo no aparelho. Será enviado depois que você entrar de novo."
+      : "Sem conexão: salvo no aparelho. Será enviado quando a internet voltar.", "aviso");
     this.atualizarFaixasConexao();
   },
 
   /** Atualiza as faixas "sem conexão" e "alterações aguardando envio". */
   async atualizarFaixasConexao() {
+    const textoReconexao = this.textoFaixaReconexao();
+    const faixaReconexao = document.getElementById("faixa-reconexao");
+    if (faixaReconexao) {
+      faixaReconexao.hidden = !textoReconexao;
+      const texto = document.getElementById("faixa-reconexao-texto");
+      if (texto) texto.textContent = textoReconexao;
+    }
     const faixaOffline = document.getElementById("faixa-offline");
     if (faixaOffline) {
-      faixaOffline.hidden = !this.semConexao();
-      faixaOffline.textContent = this.modoLocal
+      // A faixa de reconexão já explica o modo local: evita duas faixas seguidas
+      faixaOffline.hidden = !this.semConexao() || Boolean(textoReconexao);
+      faixaOffline.textContent = this.modoLocal && this._origemModoLocal !== "sessao"
         ? "Sem conexão — mostrando só os seus cartões salvos neste aparelho. As marcações serão enviadas depois do login."
         : "Sem conexão — trabalhando com os dados salvos neste aparelho.";
     }
@@ -197,6 +294,9 @@ const App = {
       });
     };
     ligarAcaoAssincrona(document.getElementById("btn-logout"), () => this.executarLogout());
+    // Spec 09 / L5: abrir sem internet (tela de login) e voltar ao login a partir do modo local
+    ligarAcaoAssincrona(document.getElementById("btn-abrir-sem-internet"), () => this.abrirSemInternet());
+    ligarAcaoAssincrona(document.getElementById("btn-reconectar"), () => this.entrarDeNovo());
     ligarAcaoAssincrona(document.getElementById("btn-refresh"), () => this.sincronizarDados());
 
     document.querySelectorAll(".nav-tab").forEach(btn => {
@@ -296,7 +396,13 @@ const App = {
     ligarAcaoAssincrona(document.getElementById("btn-refresh-audit"), () => this.carregarDadosAdmin());
   },
 
-  inicializarBotaoGoogle() {
+  /**
+   * Botão do Google. O script dele pode não carregar (sem rede, sinal fraco): tenta a cada 400 ms
+   * até ESPERA_BOTAO_GOOGLE_MS e então oferece "Abrir sem internet" (ou a orientação); depois
+   * disso, continua tentando com menos frequência por mais 2 minutos e para.
+   */
+  inicializarBotaoGoogle(tentativa = 0) {
+    clearTimeout(this._temporizadorBotaoGoogle);
     const clientId = ApiClient.getClientId();
     const container = document.getElementById("google-btn-container");
 
@@ -309,7 +415,11 @@ const App = {
     }
 
     if (!window.google || !window.google.accounts || !window.google.accounts.id) {
-      setTimeout(() => this.inicializarBotaoGoogle(), 400);
+      const rapidas = Math.ceil(this.ESPERA_BOTAO_GOOGLE_MS / 400);
+      if (tentativa === rapidas) this.aoDemorarBotaoGoogle();
+      if (tentativa < rapidas + 60) {
+        this._temporizadorBotaoGoogle = setTimeout(() => this.inicializarBotaoGoogle(tentativa + 1), tentativa < rapidas ? 400 : 2000);
+      }
       return;
     }
 
@@ -330,6 +440,34 @@ const App = {
     });
   },
 
+  /**
+   * O botão do Google não apareceu a tempo (provavelmente sem internet). Spec 09 / Q3: oferece
+   * "Abrir sem internet" se o servidor confirmou o app na última hora; senão, explica o que fazer.
+   */
+  async aoDemorarBotaoGoogle() {
+    if (this.usuarioAtual) return;
+    let retrato = null;
+    try { retrato = await Armazenamento.ler("retrato"); } catch (e) {}
+    if (this.usuarioAtual) return;
+    this.mostrarOpcaoSemInternet(this.podeAbrirSemInternet(retrato));
+  },
+
+  mostrarOpcaoSemInternet(podeAbrir) {
+    const caixa = document.getElementById("login-sem-internet");
+    if (!caixa) return;
+    document.getElementById("login-sem-internet-msg").textContent = podeAbrir
+      ? "O login do Google não respondeu. Você pode abrir os seus cartões salvos neste aparelho; as marcações serão enviadas depois do login."
+      : "Sem conexão. Abra o app com internet antes de sair para o campo e mantenha-o aberto.";
+    document.getElementById("btn-abrir-sem-internet").hidden = !podeAbrir;
+    caixa.hidden = false;
+  },
+
+  /** Botão "Abrir sem internet": confere a janela de 1 h de novo (o tempo pode ter passado). */
+  async abrirSemInternet() {
+    const entrou = await this.tentarModoLocal({ forcar: true });
+    if (!entrou && !this.usuarioAtual) this.mostrarOpcaoSemInternet(false);
+  },
+
   async processarCallbackGoogle(response) {
     const alertBox = document.getElementById("login-alert");
     const loadingText = document.getElementById("login-loading");
@@ -342,8 +480,14 @@ const App = {
     try {
       const res = await ApiClient.request("auth/login", { idToken: response.credential }, false);
       ApiClient.salvarSessao(res.sessionToken, res.usuario, res.expiraEm);
+      // Login aceito = confirmação do servidor (spec 09 / Q3); sai de um modo local que tenha ficado
+      this.modoLocal = false;
+      this._origemModoLocal = "";
+      this._confirmadoEm = Date.now();
+      this._confirmarNoRetrato = true;
       this.usuarioAtual = res.usuario;
       this.entrarModoAutenticado();
+      this.atualizarFaixasConexao();
     } catch (err) {
       document.getElementById("login-alert-msg").textContent =
         err.message || "Seu usuário não possui autorização para utilizar este sistema.";
@@ -412,6 +556,10 @@ const App = {
       const [retrato, geometria] = await Promise.all([Armazenamento.ler("retrato"), Armazenamento.ler("geometria")]);
       // O usuário pode ter saído enquanto o banco local respondia
       if (this.usuarioAtual !== usuario) return;
+      // Mantém a última confirmação do servidor já gravada (recarregar a página não a apaga)
+      if (retrato && retrato.usuario && String(retrato.usuario.email || "").toLowerCase() === String(usuario.email || "").toLowerCase()) {
+        this._confirmadoEm = Math.max(Number(this._confirmadoEm) || 0, Number(retrato.confirmadoEm) || 0);
+      }
       if (geometria && geometria.wkts) {
         this._geometria = { versao: String(geometria.versao || ""), wkts: geometria.wkts };
         this._geometriaSalva = this._geometria.versao;
@@ -420,6 +568,11 @@ const App = {
         const lista = retrato.territorios.map(t => Object.assign({}, t, { wkt: this._geometria.wkts[String(t.numero)] || "" }));
         this.aplicarListaTerritoriosServidor(lista);
         this._versaoListagem = String(retrato.versao || "");
+      }
+      // Login recém-aceito: grava a confirmação já, mesmo que a sincronização a seguir falhe
+      if (this._confirmarNoRetrato) {
+        this._confirmarNoRetrato = false;
+        await this.salvarRetratoLocal();
       }
     } catch (e) {
       // Sem retrato utilizável: segue para a sincronização normal
@@ -453,6 +606,8 @@ const App = {
     await Armazenamento.gravar("retrato", {
       versao: this._versaoListagem,
       salvoEm: Date.now(),
+      // Última resposta válida do servidor (login ou sincronização): janela de "Abrir sem internet"
+      confirmadoEm: Number(this._confirmadoEm) || 0,
       usuario: { nome: usuario.nome, email: usuario.email, perfil: usuario.perfil },
       territorios
     });
@@ -489,6 +644,8 @@ const App = {
       if (!this.semConexao()) await ApiClient.request("auth/logout", {});
     } catch (e) {}
     this.modoLocal = false;
+    this._origemModoLocal = "";
+    this._confirmadoEm = 0;
     // Logout explícito apaga tudo o que foi guardado neste aparelho
     clearTimeout(this._temporizadorRetrato);
     await Armazenamento.limparTudo();
@@ -508,6 +665,8 @@ const App = {
     document.getElementById("view-app").classList.add("hidden");
     document.getElementById("view-login").classList.remove("hidden");
 
+    const semInternet = document.getElementById("login-sem-internet");
+    if (semInternet) semInternet.hidden = true;
     if (mensagemErro) {
       document.getElementById("login-alert-msg").textContent = mensagemErro;
       document.getElementById("login-alert").classList.remove("hidden");
@@ -575,7 +734,11 @@ const App = {
         MapaTerritorios.definirChaveEsri(res.config.chaveEsri);
       }
 
+      // Resposta válida do servidor: renova a janela de "Abrir sem internet" (spec 09 / Q3)
+      this._confirmadoEm = Date.now();
       if (res.naoModificado) {
+        // Regrava o retrato mesmo sem mudança: renova salvoEm e confirmadoEm (spec 09 / L11)
+        this.salvarRetratoLocal().catch(() => {});
         if (!silencioso) Utils.mostrarToast("Tudo atualizado: nenhuma mudança desde a última sincronização.", "sucesso");
         return;
       }
@@ -592,7 +755,8 @@ const App = {
       this.salvarRetratoLocal().catch(() => {});
       if (!silencioso) Utils.mostrarToast(" Fila e mapas sincronizados!", "sucesso");
     } catch (err) {
-      Utils.mostrarToast(err.message, "erro");
+      // Sessão vencida: a faixa de reconexão já avisa (spec 09 / L5)
+      if (!(err && err.semSessao)) Utils.mostrarToast(err.message, "erro");
     } finally {
       this.sincronizando = false;
     }

@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#ffffff" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com/gsi/style; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://tile.openstreetmap.org https://server.arcgisonline.com https://ibasemaps-api.arcgis.com https://static-map-tiles-api.arcgis.com https://*.googleusercontent.com; connect-src 'self' https://script.google.com https://script.googleusercontent.com https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; font-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://server.arcgisonline.com https://ibasemaps-api.arcgis.com https://static-map-tiles-api.arcgis.com https://*.googleusercontent.com; connect-src 'self' https://script.google.com https://script.googleusercontent.com https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests;" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <script src="js/frame-guard.js?v=31"></script>
+  <script src="js/frame-guard.js?v=32"></script>
   <title>Territórios Norte PB — Gestão e Mapas</title>
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
@@ -14,20 +14,18 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="Territórios" />
 
-  <!-- Google Fonts (Inter / Google Sans style) -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <!-- Fonte Inter hospedada no próprio site (assets/fonts, licença OFL): @font-face em css/styles.css -->
+  <link rel="preload" href="assets/fonts/inter-latin-var.woff2" as="font" type="font/woff2" crossorigin />
 
   <!-- Tailwind CSS (compilado localmente) & Leaflet GIS (hospedado no próprio site) -->
-  <link rel="stylesheet" href="css/tailwind.css?v=31" />
+  <link rel="stylesheet" href="css/tailwind.css?v=32" />
   <link rel="stylesheet" href="vendor/leaflet-1.9.4/leaflet.css" />
   <script src="vendor/leaflet-1.9.4/leaflet.js"></script>
   <script src="vendor/qrcode-generator-1.4.4/qrcode.js"></script>
 
   <!-- Google Identity Services (OAuth2 / OIDC Real) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
-  <link rel="stylesheet" href="css/styles.css?v=31" />
+  <link rel="stylesheet" href="css/styles.css?v=32" />
   <!-- Hachura dos territórios ocupados (precisa estar no documento para achar o <pattern> do fim da página) -->
   <style>
     path.poligono-hachura-ocupado { fill: url(#padrao-hachura-ocupado); fill-opacity: 1; }
@@ -67,6 +65,12 @@
           <span class="giro-ocupado" aria-hidden="true"></span>
           Validando identidade Google e permissões...
         </p>
+      </div>
+
+      <!-- Sem o botão do Google (sem internet): abrir os cartões salvos, até 1 h depois da última sincronização (spec 09 / Q3) -->
+      <div id="login-sem-internet" class="login-sem-internet" role="status" hidden>
+        <p id="login-sem-internet-msg"></p>
+        <button id="btn-abrir-sem-internet" type="button" class="login-sem-internet-acao" hidden>Abrir sem internet</button>
       </div>
     </div>
   </main>
@@ -131,6 +135,11 @@
 
     <!-- Estado da conexão e alterações feitas sem rede (js/fila.js, App.atualizarFaixasConexao) -->
     <div id="faixa-offline" class="faixa-offline" role="status" hidden></div>
+    <!-- Modo local com o aparelho "online" (sessão vencida, rede de volta ou aberto sem internet): leva ao login sem interromper -->
+    <div id="faixa-reconexao" class="faixa-reconexao" role="status" hidden>
+      <p id="faixa-reconexao-texto"></p>
+      <button id="btn-reconectar" type="button" class="faixa-reconexao-acao">Entrar</button>
+    </div>
     <div id="faixa-fila" class="faixa-fila" role="status" hidden>
       <p id="faixa-fila-texto"></p>
       <button id="btn-enviar-fila" type="button" class="faixa-fila-acao">Enviar agora</button>
@@ -701,14 +710,14 @@
   </svg>
 
   <!-- Scripts Modulares da Aplicação -->
-  <script src="js/geo.js?v=31"></script>
-  <script src="js/utils.js?v=31"></script>
-  <script src="js/api.js?v=31"></script>
-  <script src="js/armazenamento.js?v=31"></script>
-  <script src="js/fila.js?v=31"></script>
-  <script src="js/modal-predios.js?v=31"></script>
-  <script src="js/map.js?v=31"></script>
-  <script src="js/instalacao.js?v=31"></script>
-  <script src="js/app.js?v=31"></script>
+  <script src="js/geo.js?v=32"></script>
+  <script src="js/utils.js?v=32"></script>
+  <script src="js/api.js?v=32"></script>
+  <script src="js/armazenamento.js?v=32"></script>
+  <script src="js/fila.js?v=32"></script>
+  <script src="js/modal-predios.js?v=32"></script>
+  <script src="js/map.js?v=32"></script>
+  <script src="js/instalacao.js?v=32"></script>
+  <script src="js/app.js?v=32"></script>
 </body>
 </html>

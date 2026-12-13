@@ -127,6 +127,39 @@ function criarAmbienteSw() {
     assert.ok(a.armazens.has(a.sw.CACHE_NAME), "casca atual preservada");
   }
 
+  // --- Instalação parcial (spec 09 / L9): um arquivo faltando rejeita a instalação e preserva a versão anterior ---
+  for (const tipoFalha of ["sem-rede", "http-404"]) {
+    const a = criarAmbienteSw();
+    const faltando = a.sw.STATIC_ASSETS.find(arq => arq.includes("vias.geojson"));
+    assert.ok(faltando, "vias.geojson está na casca");
+    for (const arq of a.sw.STATIC_ASSETS) {
+      if (arq !== faltando) a.rede.set(a.absoluta(arq), { corpo: "v-nova:" + arq });
+      else if (tipoFalha === "http-404") a.rede.set(a.absoluta(arq), { corpo: "nao encontrado", status: 404 });
+    }
+    const anterior = "territorios-pwa-shell-v31";
+    a.armazens.set(anterior, new Map([[ORIGEM + "/index.html", a.criarResposta("index-v31")]]));
+
+    await assert.rejects(a.disparar("install").espera(), /Instalação incompleta/, `install rejeitado (${tipoFalha})`);
+    assert.ok(!a.armazens.has(a.sw.CACHE_NAME), `cache incompleto da versão nova é apagado (${tipoFalha})`);
+    assert.strictEqual(a.armazens.get(anterior).get(ORIGEM + "/index.html").corpo, "index-v31", "casca anterior intacta");
+    // Sem install concluído o navegador não ativa a versão nova; a anterior segue servindo offline
+    a.rede.clear();
+    const ev = a.disparar("fetch", { request: new a.Request(`${ORIGEM}/index.html`, { mode: "navigate" }) });
+    assert.strictEqual((await ev.resposta).corpo, "index-v31", "abre offline com a versão anterior");
+  }
+
+  // --- Casca inclui imagens do Leaflet, ícone da tela inicial do iOS e a fonte local (spec 09 / L9, L10) ---
+  {
+    const { sw } = criarAmbienteSw();
+    for (const arq of ["./vendor/leaflet-1.9.4/images/layers.png", "./vendor/leaflet-1.9.4/images/layers-2x.png",
+      "./assets/apple-touch-icon.png", "./assets/fonts/inter-latin-var.woff2"]) {
+      assert.ok(sw.STATIC_ASSETS.includes(arq), `${arq} na casca`);
+    }
+    // Toda imagem referenciada pelo leaflet.css que o app usa precisa estar guardada
+    const cssLeaflet = ler("vendor/leaflet-1.9.4/leaflet.css");
+    assert.ok(cssLeaflet.includes("images/layers.png") && cssLeaflet.includes("images/layers-2x.png"));
+  }
+
   // --- Arquivo em cache: responde na hora, sem esperar a rede, e atualiza a cópia depois ---
   {
     const a = criarAmbienteSw();
@@ -259,6 +292,12 @@ function criarAmbienteSw() {
   for (const local of locais) {
     assert.ok(sw.STATIC_ASSETS.includes(local), `${local} do index.html precisa estar em STATIC_ASSETS`);
   }
+
+  // Fonte Inter no próprio site (spec 08 / Q8, spec 09 / L10): nada do Google Fonts na abertura
+  assert.ok(!/fonts\.(googleapis|gstatic)\.com/.test(index), "index.html não usa o Google Fonts");
+  assert.ok(/font-src 'self';/.test(index), "CSP: font-src só do próprio site");
+  assert.ok(/url\("?\.\.\/assets\/fonts\/inter-latin-var\.woff2"?\)/.test(ler("css/styles.css")), "@font-face local em css/styles.css");
+  assert.ok(fs.existsSync(path.join(RAIZ, "assets/fonts/OFL-Inter.txt")), "licença OFL ao lado da fonte");
 
   // ---------------------------------------------------------------------------------------------
   // Instalação: manifest e ícones
