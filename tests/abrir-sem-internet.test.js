@@ -138,10 +138,10 @@ async function testarFila() {
   delete require.cache[require.resolve(path.join(RAIZ, "js", "fila.js"))];
   const Fila = require(path.join(RAIZ, "js", "fila.js"));
   assert.deepStrictEqual(await Fila.enviar("quadras/salvar", { n: 1 }, "quadras:1", "ana@x.test"), { enfileirado: true }, "sessão vencida: marcação guardada na fila");
-  assert.deepStrictEqual(await Fila.contar("ana@x.test"), { pendentes: 1, recusados: 0 });
+  assert.deepStrictEqual(await Fila.contar("ana@x.test"), { pendentes: 1, recusados: 0, semLogin: 0 });
   const r = await Fila.descarregar("ana@x.test");
   assert.strictEqual(r.precisaLogin, true, "descarga com sessão vencida espera o login");
-  assert.deepStrictEqual(await Fila.contar("ana@x.test"), { pendentes: 1, recusados: 0 }, "nada se perde");
+  assert.deepStrictEqual(await Fila.contar("ana@x.test"), { pendentes: 1, recusados: 0, semLogin: 0 }, "nada se perde");
   erro = () => Object.assign(new Error("Território devolvido."), { codigo: 403 });
   await assert.rejects(Fila.enviar("quadras/salvar", { n: 2 }, "quadras:2", "ana@x.test"), /devolvido/, "recusa do servidor continua indo para quem chamou");
   await Armazenamento.limparTudo();
@@ -192,7 +192,8 @@ function carregarApp(amb, retratoInicial) {
     },
     FilaEscrita: {
       definirOuvinte() {},
-      contar: async () => ({ pendentes: 0, recusados: 0 }),
+      contar: async () => ({ pendentes: 0, recusados: 0, semLogin: 0 }),
+      listarSemLogin: async () => [],
       descarregar: async () => ({ enviados: 0, recusados: 0, restantes: 0, precisaLogin: false })
     },
     ApiClient: {
@@ -441,9 +442,166 @@ async function testarApp() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Aparelho compartilhado (achados F4–F7 do scan de segurança de 2026-12-13)
+// ---------------------------------------------------------------------------------------------
+function adiado() {
+  let resolver;
+  const promessa = new Promise(r => { resolver = r; });
+  return { promessa, resolver };
+}
+
+async function testarAparelhoCompartilhado() {
+  // --- F5: renovação de sessão que volta depois do logout (ou do login de outra pessoa) ---
+  for (const cenario of ["logout", "outro-login"]) {
+    const amb = criarAmbiente();
+    const respostasFetch = [];
+    const contexto = vm.createContext({
+      console, JSON, Promise, Error, String, Number,
+      window: amb.window, navigator: amb.navigator, sessionStorage: amb.sessionStorage,
+      setTimeout: amb.setTimeout, clearTimeout: amb.clearTimeout, Date: amb.Date, CustomEvent: amb.CustomEvent,
+      AbortController: class { constructor() { this.signal = { addEventListener() {} }; this.abort = () => {}; } },
+      fetch: (url, init) => {
+        const d = adiado();
+        respostasFetch.push({ corpo: JSON.parse(init.body), d });
+        return d.promessa;
+      }
+    });
+    vm.runInContext(ler("js/api.js") + "\n;globalThis.__Api = ApiClient;", contexto);
+    const Api = contexto.__Api;
+    Api.salvarSessao("T1", { email: "ana@x.test" }, amb.agora + 5 * MIN); // dentro da janela de renovação
+    const req = Api.request("territorios/listar", {}).catch(e => e);
+    await esperar();
+    assert.strictEqual(respostasFetch[0].corpo.rota, "auth/refresh");
+    if (cenario === "logout") Api.limparSessaoLocal();
+    else Api.salvarSessao("B1", { email: "bia@x.test" }, amb.agora + 60 * MIN);
+    respostasFetch[0].d.resolver({ ok: true, json: async () => ({ sucesso: true, renovada: true, sessionToken: "T2", expiraEm: amb.agora + 60 * MIN }) });
+    await esperar(6);
+    for (const r of respostasFetch.slice(1)) r.d.resolver({ ok: true, json: async () => ({ sucesso: true }) });
+    await req;
+    if (cenario === "logout") {
+      assert.strictEqual(amb.sessionStorage.getItem("AUTH_SESSION_TOKEN"), null, "token renovado não volta depois do logout");
+    } else {
+      assert.strictEqual(amb.sessionStorage.getItem("AUTH_SESSION_TOKEN"), "B1", "a sessão de quem entrou não é trocada pela da conta anterior");
+      assert.ok(respostasFetch.slice(1).every(r => r.corpo.sessionToken !== "T2"), "nenhuma chamada sai com o token da conta anterior");
+    }
+  }
+
+  // --- F6: resposta atrasada da sincronização da conta que saiu ---
+  {
+    const amb = criarAmbiente();
+    const { App, contexto, banco, respostas, definirListar } = carregarApp(amb, null);
+    const BIA = { nome: "Bia", email: "bia@x.test", perfil: "PUBLICADOR" };
+    contexto.Armazenamento.definirDono = async () => { banco.clear(); return true; };
+    respostas["auth/login"] = () => ({ sucesso: true, sessionToken: "tA", usuario: ANA, expiraEm: amb.agora + 60 * MIN });
+    const listarAna = adiado();
+    let chamadasListar = 0;
+    definirListar(() => (++chamadasListar === 1 ? listarAna.promessa : { sucesso: true, versao: "vB", territorios: [{ numero: 30, emMinhaPosse: true, wkt: "" }] }));
+    await App.processarCallbackGoogle({ credential: "jwt-ana" });
+    await esperar(10);
+    assert.strictEqual(chamadasListar, 1, "sincronização da Ana a caminho");
+    // Ana sai (sem esperar a resposta) e a Bia entra na mesma aba
+    App.sairParaTelaLogin();
+    respostas["auth/login"] = () => ({ sucesso: true, sessionToken: "tB", usuario: BIA, expiraEm: amb.agora + 60 * MIN });
+    await App.processarCallbackGoogle({ credential: "jwt-bia" });
+    await esperar(10);
+    assert.strictEqual(chamadasListar, 2, "a sincronização pendente da Ana não impede a da Bia");
+    assert.deepStrictEqual(App.territorios.map(t => t.numero), [30]);
+    // A resposta da Ana chega agora: é descartada
+    listarAna.resolver({ sucesso: true, versao: "vA", territorios: [{ numero: 7, emMinhaPosse: true, wkt: "" }, { numero: 8, emMinhaPosse: true, wkt: "" }] });
+    await esperar(10);
+    assert.deepStrictEqual(App.territorios.map(t => t.numero), [30], "lista da Ana não aparece para a Bia");
+    assert.strictEqual(banco.get("retrato").usuario.email, "bia@x.test");
+    assert.deepStrictEqual(banco.get("retrato").territorios.map(t => t.numero), [30], "nem é salva no retrato da Bia");
+  }
+
+  // --- F7: ao sair, as telas da conta anterior (como a auditoria do Admin) são esvaziadas ---
+  {
+    const amb = criarAmbiente();
+    const { App, contexto, respostas } = carregarApp(amb, null);
+    const abas = [];
+    App.alternarAba = id => abas.push(id);
+    const paineis = [criarElemento("tab-admin"), criarElemento("tab-territorios")];
+    paineis.forEach(p => p.classList.remove("hidden"));
+    contexto.document.querySelectorAll = sel => (sel === ".tab-panel" ? paineis : []);
+    const auditoria = contexto.document.getElementById("tbody-admin-auditoria");
+    const usuarios = contexto.document.getElementById("tbody-admin-usuarios");
+    auditoria.innerHTML = "<tr><td>root@exemplo.test ALTERAR_USUARIO</td></tr>";
+    usuarios.innerHTML = "<tr><td>ana@exemplo.test</td></tr>";
+    App.usuariosAdmin = [{ email: "ana@exemplo.test" }];
+    App.sairParaTelaLogin();
+    assert.strictEqual(auditoria.innerHTML, "", "auditoria esvaziada no logout");
+    assert.strictEqual(usuarios.innerHTML, "", "lista de usuários esvaziada no logout");
+    assert.strictEqual(App.usuariosAdmin.length, 0);
+    assert.ok(paineis.every(p => p.classList.contains("hidden")), "nenhuma aba fica visível");
+    // Quem entra depois começa na aba de territórios, não na que a conta anterior deixou aberta
+    respostas["auth/login"] = () => ({ sucesso: true, sessionToken: "tP", usuario: ANA, expiraEm: amb.agora + 60 * MIN });
+    await App.processarCallbackGoogle({ credential: "jwt" });
+    await esperar(6);
+    assert.strictEqual(abas[0], "tab-territorios");
+  }
+
+  // --- F4: marcação feita sem login vai marcada para a fila, e o envio pede confirmação ---
+  {
+    const amb = criarAmbiente();
+    const { App, contexto } = carregarApp(amb, null);
+    contexto.Utils.escapeHtml = s => String(s);
+    const enviadas = [];
+    const chamadasFila = [];
+    let itensSemLogin = [{ rota: "quadras/salvar", payload: { numeroTerritorio: 7 }, criadoEm: amb.agora }];
+    Object.assign(contexto.FilaEscrita, {
+      enviar: async (rota, payload, chave, email, opcoes) => { enviadas.push(opcoes); return { enfileirado: true }; },
+      listarSemLogin: async () => itensSemLogin,
+      confirmarSemLogin: async () => { chamadasFila.push("confirmar"); itensSemLogin = []; },
+      descartarSemLogin: async () => { chamadasFila.push("descartar"); itensSemLogin = []; },
+      descarregar: async () => { chamadasFila.push("descarregar"); return { enviados: 0, recusados: 0, restantes: 0, precisaLogin: false }; }
+    });
+    App.usuarioAtual = ANA;
+    App.modoLocal = true;
+    App._origemModoLocal = "retrato";
+    await App.enviarProgresso("quadras:7", "quadras/salvar", { numeroTerritorio: 7 });
+    assert.strictEqual(enviadas[0].semLogin, true, "modo local aberto pelo retrato: marcação sem login");
+    App._origemModoLocal = "sessao";
+    await App.enviarProgresso("quadras:8", "quadras/salvar", { numeroTerritorio: 8 });
+    assert.strictEqual(enviadas[1].semLogin, false, "sessão que venceu com o app aberto: mesma pessoa, sobe normal");
+
+    // Depois do login: pergunta antes de enviar; "Sim, enviar" confirma
+    App.modoLocal = false;
+    App._origemModoLocal = "";
+    const perguntas = [];
+    let respostasModal = [true];
+    contexto.ModalM3.confirmar = async opcoes => { perguntas.push(opcoes.titulo); return respostasModal.shift(); };
+    await App.enviarFilaPendente();
+    assert.deepStrictEqual(perguntas, ["Marcações feitas sem login"]);
+    assert.deepStrictEqual(chamadasFila, ["confirmar", "descarregar"]);
+
+    // "Não fui eu" + "Descartar"
+    itensSemLogin = [{ rota: "quadras/salvar", payload: { numeroTerritorio: 9 }, criadoEm: amb.agora }];
+    App._perguntouSemLogin = false;
+    chamadasFila.length = 0; perguntas.length = 0; respostasModal = [false, true];
+    await App.enviarFilaPendente();
+    assert.deepStrictEqual(perguntas, ["Marcações feitas sem login", "Descartar estas marcações?"]);
+    assert.deepStrictEqual(chamadasFila, ["descartar", "descarregar"]);
+
+    // "Não fui eu" + "Decidir depois": nada é enviado nem apagado, e não pergunta de novo sozinho
+    itensSemLogin = [{ rota: "quadras/salvar", payload: { numeroTerritorio: 9 }, criadoEm: amb.agora }];
+    App._perguntouSemLogin = false;
+    chamadasFila.length = 0; perguntas.length = 0; respostasModal = [false, false];
+    await App.enviarFilaPendente();
+    assert.deepStrictEqual(chamadasFila, ["descarregar"]);
+    perguntas.length = 0;
+    await App.enviarFilaPendente();
+    assert.deepStrictEqual(perguntas, [], "não insiste a cada envio automático");
+    respostasModal = [true];
+    await App.enviarFilaPendente({ manual: true });
+    assert.deepStrictEqual(perguntas, ["Marcações feitas sem login"], "o botão Enviar pergunta de novo");
+  }
+}
+
 (async () => {
   await testarApi();
   await testarFila();
   await testarApp();
+  await testarAparelhoCompartilhado();
   console.log("ABRIR SEM INTERNET (SPEC 09 / L5, Q3): TODOS OS TESTES PASSARAM.");
 })().catch(erro => { console.error(erro); process.exit(1); });

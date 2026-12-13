@@ -33,7 +33,7 @@ const MapaTerritorios = {
   CHAVE_ESRI: "",
   FALHAS_SATELITE_PARA_DESISTIR: 4,
   ZOOM_MIN_DETALHES: 15,          // quadras numeradas e pinos de prédios só a partir deste zoom
-  VERSAO_QUADRAS_GEO: 32,         // manter igual à VERSAO de sw.js (vale também para vias.geojson)
+  VERSAO_QUADRAS_GEO: 33,         // manter igual à VERSAO de sw.js (vale também para vias.geojson)
   ZOOM_MIN_NOMES_VIAS: 14,        // nomes das estradas no cartão rural só a partir deste zoom
   ZOOM_MIN_NOMES_VIAS_URBANO: 16, // nomes das ruas no cartão urbano e no mapa geral (spec 09)
   TAMANHO_CELULA_VIAS_M: 500,     // células do índice espacial das vias (spec 09)

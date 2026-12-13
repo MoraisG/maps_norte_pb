@@ -31,17 +31,18 @@ const logs = [];
 let consoleQuebrado = false;
 let lockLivre = true;
 const AUD = "917012478113-2nq9p3io8j8cao95gscamjh0jqrp6u4p.apps.googleusercontent.com";
-const tokenInfo = { email: "admin@x.com", email_verified: "true", aud: AUD, iss: "https://accounts.google.com", exp: String(Math.floor(agora / 1000) + 3600), name: "Admin" };
+const google = require("./apoio-google-jwt").criarEmissorGoogle();
+const idTokenAdmin = google.assinar({ email: "admin@x.com", email_verified: true, aud: AUD, iss: "https://accounts.google.com", exp: Math.floor(agora / 1000) + 3600, name: "Admin" });
 
 const ctx = {
   Date: FakeDate, JSON, Math, Number, String, Set, Object, Array, RegExp, Error, Buffer,
   console: { log: t => { if (consoleQuebrado) throw new Error("console indisponível"); logs.push(t); }, error() {}, warn() {} },
   PropertiesService: { getScriptProperties: () => ({ getProperty: () => null }) },
   CacheService: { getScriptCache: () => ({ get: k => { const e = cache[k]; return e && e.exp > agora ? e.v : null; }, put: (k, v, t) => { cache[k] = { v, exp: agora + t * 1000 }; }, remove: k => delete cache[k] }) },
-  Utilities: { base64EncodeWebSafe: s => Buffer.from(s).toString("base64"), getUuid: () => require("crypto").randomUUID(), formatDate: () => "x" },
+  Utilities: google.utilities,
   LockService: { getScriptLock: () => ({ tryLock() { agora += 11; return lockLivre; }, releaseLock() {} }) },
   SpreadsheetApp: { getActiveSpreadsheet: () => ({ getSheetByName: n => sheets[n] || null, insertSheet: n => (sheets[n] = mkSheet(n, [])) }), flush() {} },
-  UrlFetchApp: { fetch: () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify(tokenInfo) }) },
+  UrlFetchApp: google.urlFetchApp,
   ContentService: { createTextOutput: t => ({ t, setMimeType() { return this; } }), MimeType: { JSON: 1 } },
   Session: { getScriptTimeZone: () => "America/Sao_Paulo", getEffectiveUser: () => ({ getEmail: () => "admin@x.com" }) },
   Logger: { log() {} }, MailApp: {}, DriveApp: {}
@@ -52,7 +53,7 @@ const call = body => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringif
 const medicoes = () => logs.map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(m => m && m.medicao === "requisicao");
 
 // 1) Login gera uma linha com a rota e o tempo total
-let r = call({ rota: "auth/login", idToken: "aaa.bbb.ccc" });
+let r = call({ rota: "auth/login", idToken: idTokenAdmin });
 assert.ok(r.sucesso, JSON.stringify(r));
 const sessao = r.sessionToken;
 let m = medicoes().pop();

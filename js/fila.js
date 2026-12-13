@@ -11,6 +11,9 @@
  * - Recusa do servidor (ex.: território devolvido ou com outro dirigente -> 403): o item não é
  *   descartado em silêncio; fica marcado como "não enviado", com o motivo, até o usuário ver.
  * - Solicitar e devolver NÃO passam pela fila: dependem da fila de territórios no servidor.
+ * - Marcação feita SEM LOGIN (modo local aberto pelo retrato do aparelho): fica marcada como
+ *   semLogin e não sobe sozinha. Depois do próximo login, a pessoa confirma que foi ela que fez
+ *   (ou descarta). Assim, quem pegar o aparelho sem a conta não envia nada em nome do dono.
  */
 const FilaEscrita = {
   MAX_TENTATIVAS: 8,          // falhas de comunicação seguidas antes de dar o item como não enviado
@@ -41,7 +44,11 @@ const FilaEscrita = {
    * Envia agora ou guarda para depois. Devolve a resposta do servidor ou { enfileirado: true }.
    * Recusa do servidor (erro com código) é lançada para quem chamou desfazer a marcação.
    */
-  async enviar(rota, payload, chave, email) {
+  async enviar(rota, payload, chave, email, opcoes) {
+    if (opcoes && opcoes.semLogin) {
+      await this.enfileirar(rota, payload, chave, email, { semLogin: true });
+      return { enfileirado: true };
+    }
     const pendentes = (await this._itens(email)).some(i => i.chave === chave && !i.recusado);
     // Se já há marcação desta chave esperando, a nova entra na fila também (mantém a ordem)
     if (!pendentes && !this._semRede()) {
@@ -56,7 +63,7 @@ const FilaEscrita = {
     return { enfileirado: true };
   },
 
-  async enfileirar(rota, payload, chave, email) {
+  async enfileirar(rota, payload, chave, email, opcoes) {
     for (const item of await this._itens(email)) {
       if (item.chave === chave) await Armazenamento.filaRemover(item.id);
     }
@@ -64,16 +71,37 @@ const FilaEscrita = {
       rota, payload, chave,
       email: String(email || "").toLowerCase(),
       criadoEm: Date.now(),
-      tentativas: 0
+      tentativas: 0,
+      semLogin: Boolean(opcoes && opcoes.semLogin)
     });
     this._avisar();
   },
 
-  /** { pendentes, recusados } da conta informada. */
+  /** { pendentes, recusados, semLogin } da conta informada (semLogin está contido em pendentes). */
   async contar(email) {
     const itens = await this._itens(email);
     const recusados = itens.filter(i => i.recusado).length;
-    return { pendentes: itens.length - recusados, recusados };
+    const semLogin = itens.filter(i => !i.recusado && i.semLogin).length;
+    return { pendentes: itens.length - recusados, recusados, semLogin };
+  },
+
+  /** Marcações feitas sem login que esperam a confirmação de quem entrou. */
+  async listarSemLogin(email) {
+    return (await this._itens(email)).filter(i => !i.recusado && i.semLogin);
+  },
+
+  /** A pessoa que entrou confirmou: as marcações sem login passam a subir normalmente. */
+  async confirmarSemLogin(email) {
+    for (const item of await this.listarSemLogin(email)) {
+      item.semLogin = false;
+      await Armazenamento.filaAtualizar(item);
+    }
+    this._avisar();
+  },
+
+  async descartarSemLogin(email) {
+    for (const item of await this.listarSemLogin(email)) await Armazenamento.filaRemover(item.id);
+    this._avisar();
   },
 
   async listarRecusados(email) {
@@ -97,8 +125,13 @@ const FilaEscrita = {
   },
 
   async _descarregar(email) {
-    const resultado = { enviados: 0, recusados: 0, restantes: 0, precisaLogin: false };
-    const pendentes = (await this._itens(email)).filter(i => !i.recusado);
+    const resultado = { enviados: 0, recusados: 0, restantes: 0, precisaLogin: false, aguardandoConfirmacao: 0 };
+    const naoRecusados = (await this._itens(email)).filter(i => !i.recusado);
+    // Sem login: não sobem até a confirmação (e seguram as marcações da mesma chave feitas depois,
+    // para a ordem não se inverter)
+    const chavesSemLogin = new Set(naoRecusados.filter(i => i.semLogin).map(i => i.chave));
+    const pendentes = naoRecusados.filter(i => !chavesSemLogin.has(i.chave));
+    resultado.aguardandoConfirmacao = naoRecusados.length - pendentes.length;
     if (!pendentes.length) return resultado;
 
     if (this._semRede()) {
