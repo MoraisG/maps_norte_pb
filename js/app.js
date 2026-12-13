@@ -22,6 +22,8 @@ const App = {
   _pendentesPorChave: {},                 // escritas de progresso em andamento, por prédio/território
   _seriePorChave: {},
   _geometria: { versao: "", wkts: {} },   // polígonos por número de território, recebidos à parte da listagem
+  _geracaoSessao: 0,                      // sobe a cada saída para o login: respostas antigas são descartadas
+  _perguntouSemLogin: false,              // já perguntou nesta sessão sobre as marcações feitas sem login
 
   init() {
     this.registrarServiceWorker();
@@ -187,12 +189,57 @@ const App = {
   /** Envia a fila do aparelho (se houver) e avisa o resultado. */
   async enviarFilaPendente(opcoes) {
     if (!this.usuarioAtual || this.modoLocal) return null;
+    await this.confirmarMarcacoesSemLogin(Boolean(opcoes && opcoes.manual));
+    if (!this.usuarioAtual || this.modoLocal) return null;
     const r = await FilaEscrita.descarregar(this.usuarioAtual.email);
     if (r.enviados) Utils.mostrarToast(`${r.enviados} alteração(ões) feita(s) sem conexão foram enviadas.`, "sucesso");
     else if (opcoes && opcoes.manual && r.restantes) Utils.mostrarToast("Ainda sem conexão com o servidor. As alterações continuam guardadas no aparelho.", "aviso");
     if (r.recusados) Utils.mostrarToast(`${r.recusados} alteração(ões) não foram aceitas pelo servidor. Toque em "Ver" para os detalhes.`, "erro");
     this.atualizarFaixasConexao();
     return r;
+  },
+
+  /**
+   * Marcações feitas neste aparelho sem login (modo local) só sobem depois que a pessoa que
+   * entrou confirma que foi ela. Pergunta uma vez por sessão (ou quando ela toca em "Enviar").
+   * Não confirmou: as marcações ficam guardadas, e ela pode descartá-las.
+   */
+  async confirmarMarcacoesSemLogin(manual) {
+    const usuario = this.usuarioAtual;
+    if (!usuario || (this._perguntouSemLogin && !manual)) return;
+    const itens = await FilaEscrita.listarSemLogin(usuario.email);
+    if (!itens.length || this.usuarioAtual !== usuario) return;
+    this._perguntouSemLogin = true;
+    const nomes = { "predios/marcar-trabalhado": "Prédio trabalhado", "predios/marcar-apartamentos": "Apartamentos trabalhados", "quadras/salvar": "Quadras trabalhadas", "pontos/marcar-visitado": "Casa visitada" };
+    const linhas = itens.map(i => {
+      const territorio = i.payload && i.payload.numeroTerritorio ? ` — Território ${Number(i.payload.numeroTerritorio)}` : "";
+      const quando = i.criadoEm ? Utils.escapeHtml(new Date(Number(i.criadoEm)).toLocaleString("pt-BR")) : "";
+      return `<li><strong>${Utils.escapeHtml(nomes[i.rota] || i.rota)}${Utils.escapeHtml(territorio)}</strong>${quando ? `<br>${quando}` : ""}</li>`;
+    }).join("");
+    const enviar = await ModalM3.confirmar({
+      titulo: "Marcações feitas sem login",
+      mensagem: `Estas ${itens.length === 1 ? "marcação foi feita" : `${itens.length} marcações foram feitas`} neste aparelho com o app aberto sem login. Foi você? Elas só serão enviadas com a sua confirmação.`,
+      detalhesHtml: `<ul class="lista-nao-enviados">${linhas}</ul>`,
+      textoConfirmar: "Sim, enviar",
+      textoCancelar: "Não fui eu",
+      icone: "❓"
+    });
+    if (this.usuarioAtual !== usuario) return;
+    if (enviar) {
+      await FilaEscrita.confirmarSemLogin(usuario.email);
+      return;
+    }
+    const descartar = await ModalM3.confirmar({
+      titulo: "Descartar estas marcações?",
+      mensagem: "Elas serão apagadas deste aparelho e não serão enviadas. Se preferir decidir depois, elas continuam guardadas e você pode enviá-las pelo botão \"Enviar\" da faixa de alterações.",
+      textoConfirmar: "Descartar",
+      textoCancelar: "Decidir depois",
+      variante: "perigo",
+      icone: "⚠️"
+    });
+    if (this.usuarioAtual !== usuario) return;
+    if (descartar) await FilaEscrita.descartarSemLogin(usuario.email);
+    this.atualizarFaixasConexao();
   },
 
   avisarGuardadoNoAparelho() {
@@ -222,10 +269,12 @@ const App = {
     const faixaFila = document.getElementById("faixa-fila");
     if (!faixaFila) return;
     const email = this.usuarioAtual ? this.usuarioAtual.email : "";
-    const { pendentes, recusados } = email ? await FilaEscrita.contar(email) : { pendentes: 0, recusados: 0 };
+    const { pendentes, recusados, semLogin } = email ? await FilaEscrita.contar(email) : { pendentes: 0, recusados: 0, semLogin: 0 };
     faixaFila.hidden = !(pendentes || recusados);
     const partes = [];
-    if (pendentes) partes.push(`${pendentes} ${pendentes === 1 ? "alteração aguardando" : "alterações aguardando"} envio`);
+    const paraEnviar = pendentes - (semLogin || 0);
+    if (paraEnviar) partes.push(`${paraEnviar} ${paraEnviar === 1 ? "alteração aguardando" : "alterações aguardando"} envio`);
+    if (semLogin) partes.push(`${semLogin} feita${semLogin === 1 ? "" : "s"} sem login, aguardando confirmação`);
     if (recusados) partes.push(`${recusados} não ${recusados === 1 ? "enviada" : "enviadas"}`);
     document.getElementById("faixa-fila-texto").textContent = partes.join(" · ");
     document.getElementById("btn-enviar-fila").hidden = !pendentes || this.semConexao();
@@ -538,6 +587,10 @@ const App = {
       badgeRole.className = "px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full bg-[#d3e3fd] text-[#041e49]";
     }
 
+    // Sempre começa numa aba que todo perfil pode ver (a aba aberta pela conta anterior, como o
+    // painel Admin, não continua visível para quem entra depois)
+    this.alternarAba("tab-territorios");
+
     if (!this.modoLocal) this.abrirComRetratoLocal();
   },
 
@@ -657,11 +710,15 @@ const App = {
 
   sairParaTelaLogin(mensagemErro = "") {
     ApiClient.limparSessaoLocal();
+    this._geracaoSessao++;
     this.usuarioAtual = null;
     this._versaoListagem = "";
     this._linkDiretoProcessado = false;
+    this._perguntouSemLogin = false;
+    this.usuariosAdmin = [];
     this.territoriosSelecionados.clear();
     this.atualizarBarraSelecaoFlutuante();
+    this.limparTelasDaConta();
     document.getElementById("view-app").classList.add("hidden");
     document.getElementById("view-login").classList.remove("hidden");
 
@@ -674,6 +731,28 @@ const App = {
       document.getElementById("login-alert").classList.add("hidden");
     }
     this.inicializarBotaoGoogle();
+  },
+
+  /**
+   * Ao sair, nada do que a conta anterior viu fica na página (a próxima pessoa pode entrar na
+   * mesma aba sem recarregar): esvazia listas e tabelas, inclusive a auditoria e os usuários do
+   * painel Admin, e esconde todas as abas.
+   */
+  limparTelasDaConta() {
+    const conteiners = [
+      "grid-territorios", "grid-meus-territorios", "tbody-dash-ocupados", "tbody-meu-historico",
+      "tbody-admin-usuarios", "lista-territorios-inativos", "lista-revisoes-predios",
+      "lista-revisoes-predios-decididas", "tbody-admin-auditoria"
+    ];
+    for (const id of conteiners) {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = "";
+    }
+    document.querySelectorAll(".tab-panel").forEach(sec => sec.classList.add("hidden"));
+    document.querySelectorAll(".nav-tab").forEach(btn => btn.classList.remove("active-tab"));
+    if (typeof MapaTerritorios !== "undefined" && MapaTerritorios.fecharModalTerritorio) {
+      try { MapaTerritorios.fecharModalTerritorio(); } catch (e) {}
+    }
   },
 
   alternarAba(tabId) {
@@ -707,20 +786,28 @@ const App = {
 
   /** opcoes.silencioso: sincronização de fundo (não mostra aviso quando dá certo). */
   async sincronizarDados(opcoes) {
-    if (this.sincronizando) return;
+    // Uma sincronização de uma conta que já saiu não bloqueia a da conta atual
+    if (this.sincronizando && this._geracaoSincronizando === this._geracaoSessao) return;
     const silencioso = Boolean(opcoes && opcoes.silencioso);
     // Sincronização de fundo não atropela marcações que ainda estão sendo enviadas
     if (silencioso && Object.keys(this._pendentesPorChave).length) return;
     if (this.modoLocal) return;
+    // A resposta só vale para a conta que pediu: se alguém sair (e outra pessoa entrar) enquanto
+    // ela está a caminho, é descartada em vez de aparecer e ser salva na conta seguinte
+    const usuario = this.usuarioAtual;
+    const geracao = this._geracaoSessao;
+    const contaMudou = () => this._geracaoSessao !== geracao || this.usuarioAtual !== usuario || this.modoLocal;
     // Primeiro sobe o que foi marcado sem conexão; enquanto houver pendência, a lista do servidor
     // não é aplicada (apagaria da tela marcações que ainda não chegaram lá)
     const fila = await this.enviarFilaPendente();
+    if (contaMudou()) return;
     if (fila && fila.restantes) {
       if (!silencioso) Utils.mostrarToast("Há alterações aguardando envio. A lista será atualizada depois que elas forem enviadas.", "aviso");
       return;
     }
     if (fila && fila.enviados) this._versaoListagem = "";
     this.sincronizando = true;
+    this._geracaoSincronizando = geracao;
     try {
       // versaoConhecida: se nada mudou desde a última sincronização, o servidor responde só
       // "não modificado". geometriaSeparada: os polígonos (wkt) vêm à parte e só quando mudam.
@@ -729,6 +816,7 @@ const App = {
         geometriaSeparada: true,
         versaoGeometria: this._geometria.versao || ""
       });
+      if (contaMudou()) return;
       // Configuração entregue só a usuários autenticados (ex.: chave de mapas da Esri)
       if (res.config) {
         MapaTerritorios.definirChaveEsri(res.config.chaveEsri);
@@ -755,10 +843,11 @@ const App = {
       this.salvarRetratoLocal().catch(() => {});
       if (!silencioso) Utils.mostrarToast(" Fila e mapas sincronizados!", "sucesso");
     } catch (err) {
+      if (contaMudou()) return;
       // Sessão vencida: a faixa de reconexão já avisa (spec 09 / L5)
       if (!(err && err.semSessao)) Utils.mostrarToast(err.message, "erro");
     } finally {
-      this.sincronizando = false;
+      if (this._geracaoSincronizando === geracao) this.sincronizando = false;
     }
   },
 
@@ -1521,7 +1610,10 @@ const App = {
     this._pendentesPorChave[chave] = (this._pendentesPorChave[chave] || 0) + 1;
     const anterior = this._seriePorChave[chave] || Promise.resolve();
     const email = this.usuarioAtual ? this.usuarioAtual.email : "";
-    const atual = anterior.catch(() => {}).then(() => FilaEscrita.enviar(rota, payload, chave, email));
+    // Modo local aberto sem login (retrato do aparelho ou "Abrir sem internet"): a marcação só
+    // sobe depois que a pessoa entrar e confirmar que foi ela (achado F4 do scan de segurança)
+    const semLogin = this.modoLocal && this._origemModoLocal !== "sessao";
+    const atual = anterior.catch(() => {}).then(() => FilaEscrita.enviar(rota, payload, chave, email, { semLogin }));
     this._seriePorChave[chave] = atual;
     const concluir = () => {
       this._pendentesPorChave[chave]--;

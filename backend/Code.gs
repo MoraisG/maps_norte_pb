@@ -443,7 +443,7 @@ function rotearRequisicaoInterna(metodo, payload) {
         return respostaJson({
           sucesso: true,
           resumo: obterIndicadoresAdmin(usuario),
-          historicoRecente: listarHistoricoMovimentacoes(usuario, true).slice(0, 100)
+          historicoRecente: projetarHistoricoParaPerfil(usuario, listarHistoricoMovimentacoes(usuario, true).slice(0, 100))
         });
 
       case "admin/usuarios/listar":
@@ -534,6 +534,156 @@ function rotearRequisicaoInterna(metodo, payload) {
  * CAMADA 1, 2 e 3: IDENTIDADE GOOGLE, WHITELIST E SESSÃO (CacheService)
  * ============================================================================
  */
+/**
+ * ----------------------------------------------------------------------------
+ * Verificação LOCAL do ID Token do Google (RS256)
+ * ----------------------------------------------------------------------------
+ * As chaves públicas do Google (JWKS) ficam em cache; cada login confere a assinatura aqui, sem
+ * chamar o tokeninfo. Assim um token forjado não gasta a quota diária de UrlFetch da conta nem
+ * ocupa o teto global de logins (que derrubaria o login de todos).
+ */
+const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+const GOOGLE_JWKS_CACHE = "GOOGLE_JWKS_V1";
+const GOOGLE_JWKS_CACHE_SEGUNDOS = 21600;   // 6 h (máximo do CacheService); o Google gira as chaves com antecedência
+const GOOGLE_JWKS_RECARGA_MIN_SEGUNDOS = 300; // kid desconhecido busca de novo no máximo a cada 5 min
+// Prefixo DER do DigestInfo de SHA-256 (PKCS#1 v1.5, RFC 8017 §9.2)
+const DIGESTINFO_SHA256_HEX = "3031300d060960864801650304020105000420";
+
+function verificacaoLocalDisponivel() {
+  return typeof BigInt === "function";
+}
+
+function base64UrlBytesComSinal(segmento) {
+  let s = String(segmento || "");
+  while (s.length % 4) s += "=";
+  return Utilities.base64DecodeWebSafe(s); // Byte[] do Java: valores de -128 a 127
+}
+
+function base64UrlParaBytes(segmento) {
+  return base64UrlBytesComSinal(segmento).map(b => b & 0xff);
+}
+
+function bytesParaHex(bytes) {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += ((bytes[i] & 0xff) + 0x100).toString(16).slice(1);
+  return hex;
+}
+
+function base64UrlParaJson(segmento) {
+  // newBlob recebe os bytes como o Java os entrega (com sinal); nomes acentuados chegam inteiros
+  return JSON.parse(Utilities.newBlob(base64UrlBytesComSinal(segmento)).getDataAsString("UTF-8"));
+}
+
+function potenciaModular(base, expoente, modulo) {
+  let resultado = BigInt(1);
+  let b = base % modulo;
+  let e = expoente;
+  const zero = BigInt(0), um = BigInt(1), dois = BigInt(2);
+  while (e > zero) {
+    if (e % dois === um) resultado = (resultado * b) % modulo;
+    e = e / dois;
+    b = (b * b) % modulo;
+  }
+  return resultado;
+}
+
+/**
+ * Confere uma assinatura RS256 (RSASSA-PKCS1-v1_5 com SHA-256) com a chave { n, e } em base64url.
+ * Compara a codificação EMSA inteira (não interpreta a estrutura), como recomenda a RFC 8017.
+ */
+function assinaturaRs256Valida(entradaAssinada, assinaturaB64Url, chave) {
+  const nBytes = base64UrlParaBytes(chave.n);
+  while (nBytes.length && nBytes[0] === 0) nBytes.shift();
+  const k = nBytes.length;
+  if (k < 256) return false; // chave RSA menor que 2048 bits não é aceita
+  const sigBytes = base64UrlParaBytes(assinaturaB64Url);
+  if (sigBytes.length !== k) return false;
+
+  const n = BigInt("0x" + bytesParaHex(nBytes));
+  const e = BigInt("0x" + bytesParaHex(base64UrlParaBytes(chave.e)));
+  const s = BigInt("0x" + bytesParaHex(sigBytes));
+  if (s >= n) return false;
+
+  let emHex = potenciaModular(s, e, n).toString(16);
+  while (emHex.length < k * 2) emHex = "0" + emHex;
+
+  const hash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, entradaAssinada, Utilities.Charset.UTF_8);
+  const t = DIGESTINFO_SHA256_HEX + bytesParaHex(hash);
+  const preenchimento = k * 2 - 6 - t.length; // 00 01 FF..FF 00 || T
+  if (preenchimento < 16) return false;
+  const esperado = "0001" + "f".repeat(preenchimento) + "00" + t;
+  return emHex === esperado;
+}
+
+/** Chaves públicas do Google por kid. recarregar: busca de novo (respeitando o intervalo mínimo). */
+function obterChavesGoogle(recarregar) {
+  const cache = CacheService.getScriptCache();
+  if (!recarregar) {
+    const salvo = cache.get(GOOGLE_JWKS_CACHE);
+    if (salvo) {
+      try { return JSON.parse(salvo); } catch (e) {}
+    }
+  }
+  if (cache.get(GOOGLE_JWKS_CACHE + "_RECARGA")) {
+    // Já buscou há pouco: nem um kid inventado nem o cache vazio forçam nova busca
+    if (recarregar) return null;
+    const reserva = lerPropriedade("GOOGLE_JWKS_RESERVA", "");
+    if (!reserva) throw new Error("JWKS_INDISPONIVEL");
+    return JSON.parse(reserva);
+  }
+  cache.put(GOOGLE_JWKS_CACHE + "_RECARGA", "1", GOOGLE_JWKS_RECARGA_MIN_SEGUNDOS);
+  const resp = UrlFetchApp.fetch(GOOGLE_JWKS_URL, { muteHttpExceptions: true });
+  if (resp.getResponseCode() !== 200) throw new Error("JWKS_INDISPONIVEL");
+  const jwks = JSON.parse(resp.getContentText());
+  const chaves = {};
+  (jwks.keys || []).forEach(c => {
+    if (c && c.kty === "RSA" && c.kid && c.n && c.e && (!c.alg || c.alg === "RS256")) chaves[c.kid] = { n: c.n, e: c.e };
+  });
+  if (!Object.keys(chaves).length) throw new Error("JWKS_INDISPONIVEL");
+  const texto = JSON.stringify(chaves);
+  cache.put(GOOGLE_JWKS_CACHE, texto, GOOGLE_JWKS_CACHE_SEGUNDOS);
+  try { PropertiesService.getScriptProperties().setProperty("GOOGLE_JWKS_RESERVA", texto); } catch (e) {}
+  return chaves;
+}
+
+/**
+ * { ok: true, payload } se o token tem assinatura válida de uma chave do Google;
+ * { ok: false } se não tem; { ok: false, indisponivel: true } se as chaves não puderam ser obtidas.
+ */
+function verificarIdTokenGoogleLocal(idToken) {
+  const partes = String(idToken || "").split(".");
+  if (partes.length !== 3) return { ok: false };
+  let cabecalho, payload;
+  try {
+    cabecalho = base64UrlParaJson(partes[0]);
+    payload = base64UrlParaJson(partes[1]);
+  } catch (e) {
+    return { ok: false };
+  }
+  if (!cabecalho || cabecalho.alg !== "RS256" || typeof cabecalho.kid !== "string" || !cabecalho.kid) return { ok: false };
+  if (!payload || typeof payload !== "object") return { ok: false };
+
+  let chave;
+  try {
+    let chaves = obterChavesGoogle(false);
+    chave = chaves && chaves[cabecalho.kid];
+    if (!chave) {
+      chaves = obterChavesGoogle(true);
+      chave = chaves && chaves[cabecalho.kid];
+    }
+  } catch (e) {
+    return { ok: false, indisponivel: true };
+  }
+  if (!chave) return { ok: false };
+
+  try {
+    if (!assinaturaRs256Valida(partes[0] + "." + partes[1], partes[2], chave)) return { ok: false };
+  } catch (e) {
+    return { ok: false };
+  }
+  return { ok: true, payload: payload };
+}
+
 function autenticarGoogleIdentity(idToken) {
   if (!idToken) {
     return respostaJson({ sucesso: false, codigo: 401, erro: "Token de identidade do Google ausente." });
@@ -545,30 +695,64 @@ function autenticarGoogleIdentity(idToken) {
     return respostaJson({ sucesso: false, codigo: 401, erro: "Credencial do Google inválida ou expirada." });
   }
 
-  // Rate limit global: protege quotas de UrlFetch/execução e a aba Auditoria
-  if (!consumirCota("LOGIN_GLOBAL", CONFIG.LOGIN_LIMITE_POR_MINUTO, 60)) {
-    return respostaJson({ sucesso: false, codigo: 429, erro: "Muitas tentativas de login no momento. Aguarde um minuto e tente novamente." });
-  }
-
-  // Valida criptograficamente o JWT direto no servidor OAuth2 do Google
-  const urlVerificacao = "https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(idToken);
-  let resp;
-  try {
-    resp = UrlFetchApp.fetch(urlVerificacao, { muteHttpExceptions: true });
-  } catch (e) {
-    return respostaJson({ sucesso: false, codigo: 503, erro: "Falha ao contatar serviço de identidade do Google." });
-  }
-
-  if (resp.getResponseCode() !== 200) {
-    registrarAuditoriaLimitada("LOGIN_TOKEN_INVALIDO", 300, "LOGIN_TOKEN_INVALIDO", "Desconhecido", "-", "-", "ERRO", "ID Token rejeitado pelo Google (registro agregado a cada 5 min)");
-    return respostaJson({ sucesso: false, codigo: 401, erro: "Credencial do Google inválida ou expirada." });
-  }
+  const respostaCredencialInvalida = () =>
+    respostaJson({ sucesso: false, codigo: 401, erro: "Credencial do Google inválida ou expirada." });
+  const respostaMuitasTentativas = () =>
+    respostaJson({ sucesso: false, codigo: 429, erro: "Muitas tentativas de login no momento. Aguarde um minuto e tente novamente." });
 
   let tokenInfo;
-  try {
-    tokenInfo = JSON.parse(resp.getContentText());
-  } catch (e) {
-    return respostaJson({ sucesso: false, codigo: 401, erro: "Credencial do Google inválida ou expirada." });
+  if (verificacaoLocalDisponivel()) {
+    // Assinatura RS256 conferida aqui, com as chaves públicas do Google em cache: um token forjado
+    // é recusado sem gastar UrlFetch e sem ocupar o limite global de logins.
+    const verificacao = verificarIdTokenGoogleLocal(tokenStr);
+    if (verificacao.indisponivel) {
+      return respostaJson({ sucesso: false, codigo: 503, erro: "Falha ao contatar serviço de identidade do Google." });
+    }
+    if (!verificacao.ok) {
+      registrarAuditoriaLimitada("LOGIN_TOKEN_INVALIDO", 300, "LOGIN_TOKEN_INVALIDO", "Desconhecido", "-", "-", "ERRO", "ID Token com assinatura inválida (registro agregado a cada 5 min)");
+      return respostaCredencialInvalida();
+    }
+    tokenInfo = verificacao.payload;
+    // Só tokens legítimos do Google chegam aqui: o teto global protege a planilha e a execução
+    if (!consumirCota("LOGIN_GLOBAL", CONFIG.LOGIN_LIMITE_POR_MINUTO, 60)) return respostaMuitasTentativas();
+  } else {
+    // Ambiente sem BigInt (não esperado no V8): valida no servidor OAuth2 do Google, como antes
+    if (!consumirCota("LOGIN_GLOBAL", CONFIG.LOGIN_LIMITE_POR_MINUTO, 60)) return respostaMuitasTentativas();
+    const urlVerificacao = "https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(idToken);
+    let resp;
+    try {
+      resp = UrlFetchApp.fetch(urlVerificacao, { muteHttpExceptions: true });
+    } catch (e) {
+      return respostaJson({ sucesso: false, codigo: 503, erro: "Falha ao contatar serviço de identidade do Google." });
+    }
+    if (resp.getResponseCode() !== 200) {
+      registrarAuditoriaLimitada("LOGIN_TOKEN_INVALIDO", 300, "LOGIN_TOKEN_INVALIDO", "Desconhecido", "-", "-", "ERRO", "ID Token rejeitado pelo Google (registro agregado a cada 5 min)");
+      return respostaCredencialInvalida();
+    }
+    try {
+      tokenInfo = JSON.parse(resp.getContentText());
+    } catch (e) {
+      return respostaCredencialInvalida();
+    }
+  }
+
+  // Token de outra aplicação ou de outro emissor: o e-mail dentro dele não pertence a quem o
+  // apresentou (pode ser de uma vítima que entrou num site de terceiros), então a recusa é
+  // anônima e NÃO conta como tentativa inválida desse e-mail (não leva à Blacklist).
+  if (CONFIG.GOOGLE_CLIENT_ID && tokenInfo.aud !== CONFIG.GOOGLE_CLIENT_ID) {
+    registrarAuditoriaLimitada("LOGIN_AUD_DIVERGENTE", 300, "LOGIN_TOKEN_INVALIDO", "Desconhecido", "-", "-", "ERRO", "Token emitido para outra aplicação cliente (registro agregado a cada 5 min)");
+    return respostaJson({ sucesso: false, codigo: 401, erro: "Token emitido para outra aplicação cliente." });
+  }
+
+  if (CONFIG.GOOGLE_ISSUERS.indexOf(String(tokenInfo.iss || "")) === -1) {
+    registrarAuditoriaLimitada("LOGIN_ISS_DIVERGENTE", 300, "LOGIN_TOKEN_INVALIDO", "Desconhecido", "-", "-", "ERRO", "Emissor do token não é o Google (registro agregado a cada 5 min)");
+    return respostaCredencialInvalida();
+  }
+
+  const expSeg = Number(tokenInfo.exp || 0);
+  if (!expSeg || expSeg * 1000 < Date.now()) {
+    // Token expirado é situação normal (aba aberta há muito tempo): não conta como tentativa inválida
+    return respostaCredencialInvalida();
   }
 
   // Nome e e-mail vêm do perfil Google do próprio solicitante (dado não confiável): sempre sanitizados
@@ -581,7 +765,8 @@ function autenticarGoogleIdentity(idToken) {
     return respostaBloqueioBlacklist();
   }
 
-  // Cada recusa abaixo conta como tentativa inválida para o e-mail (5 → Blacklist)
+  // Daqui em diante o token é desta aplicação: cada recusa conta como tentativa inválida para o
+  // e-mail (5 → Blacklist)
   const recusar = (codigo, motivo, mensagem) => {
     const bloqueou = registrarFalhaLogin(emailAutenticado, motivo);
     return bloqueou ? respostaBloqueioBlacklist() : respostaJson({ sucesso: false, codigo: codigo, erro: mensagem });
@@ -589,20 +774,6 @@ function autenticarGoogleIdentity(idToken) {
 
   if (tokenInfo.email_verified !== "true" && tokenInfo.email_verified !== true) {
     return recusar(401, "E-mail Google não verificado", "O endereço de e-mail da conta Google não está verificado.");
-  }
-
-  if (CONFIG.GOOGLE_CLIENT_ID && tokenInfo.aud !== CONFIG.GOOGLE_CLIENT_ID) {
-    return recusar(401, "Client ID divergente (token de outra aplicação)", "Token emitido para outra aplicação cliente.");
-  }
-
-  if (CONFIG.GOOGLE_ISSUERS.indexOf(String(tokenInfo.iss || "")) === -1) {
-    return recusar(401, "Emissor do token não é o Google", "Credencial do Google inválida ou expirada.");
-  }
-
-  const expSeg = Number(tokenInfo.exp || 0);
-  if (!expSeg || expSeg * 1000 < Date.now()) {
-    // Token expirado é situação normal (aba aberta há muito tempo): não conta como tentativa inválida
-    return respostaJson({ sucesso: false, codigo: 401, erro: "Credencial do Google inválida ou expirada." });
   }
 
   // Garante que as abas de segurança ('Usuarios' e 'Auditoria') existam
@@ -702,6 +873,9 @@ function renovarSessao(tokenAtual, sessao, usuario) {
   const graca = Math.min(CONFIG.SESSION_GRACE_SECONDS, Math.max(1, Math.floor(restanteMs / 1000)));
   sessao.expiraEm = Math.min(sessao.expiraEm, Date.now() + graca * 1000);
   sessao.substituida = true;
+  // Liga o token antigo ao novo: um logout feito com o antigo (renovação ainda em voo no
+  // aparelho) revoga também o novo, que o aparelho talvez nem chegue a guardar
+  sessao.sucessor = nova.sessionToken;
   cache.put("SESS_" + tokenAtual, JSON.stringify(sessao), graca);
 
   return respostaJson({ sucesso: true, renovada: true, sessionToken: nova.sessionToken, expiraEm: nova.expiraEm });
@@ -709,7 +883,18 @@ function renovarSessao(tokenAtual, sessao, usuario) {
 
 function revogarSessao(sessionToken, email) {
   if (!sessionToken) return;
-  CacheService.getScriptCache().remove("SESS_" + sessionToken);
+  const cache = CacheService.getScriptCache();
+  // Segue a cadeia de renovações a partir deste token (curta: o antigo só vive a janela de graça)
+  let atual = String(sessionToken);
+  for (let i = 0; atual && i < 20; i++) {
+    let proximo = "";
+    try {
+      const raw = cache.get("SESS_" + atual);
+      if (raw) proximo = String(JSON.parse(raw).sucessor || "");
+    } catch (e) {}
+    cache.remove("SESS_" + atual);
+    atual = proximo;
+  }
   registrarAuditoria("LOGOUT", "-", email || "-", "-", "SUCESSO", "Sessão revogada");
 }
 
@@ -2047,6 +2232,15 @@ function transferirTerritorioAdminTransacional(admin, payload) {
  * HISTÓRICO, ADMINISTRAÇÃO DE USUÁRIOS, AUDITORIA E LEMBRETES
  * ============================================================================
  */
+/**
+ * O e-mail de quem movimentou o território só sai para quem pode ver e-mails (usuarios.verEmail,
+ * hoje só ADMIN), a mesma regra da projeção dos territórios e da auditoria.
+ */
+function projetarHistoricoParaPerfil(usuario, lista) {
+  if (temPermissao(usuario, "usuarios.verEmail")) return lista;
+  return lista.map(item => Object.assign({}, item, { email: "" }));
+}
+
 function listarHistoricoMovimentacoes(usuario, todosOsUsuarios) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheetResp = ss.getSheetByName("Respostas");

@@ -64,9 +64,13 @@ const ApiClient = {
     // Single-flight: várias requisições simultâneas compartilham a mesma renovação
     if (!this._renovacaoEmAndamento) {
       this._renovacaoEmAndamento = (async () => {
+        const tokenRenovado = this.obterTokenSessao();
         try {
-          const res = await this._enviar("auth/refresh", {}, this.obterTokenSessao());
-          if (res && res.sucesso && res.sessionToken) {
+          const res = await this._enviar("auth/refresh", {}, tokenRenovado);
+          // Só grava se a sessão que foi renovada ainda é a deste aparelho: depois de um logout
+          // (ou do login de outra pessoa) a resposta atrasada é ignorada
+          const mesmaSessao = tokenRenovado && sessionStorage.getItem("AUTH_SESSION_TOKEN") === tokenRenovado;
+          if (mesmaSessao && res && res.sucesso && res.sessionToken) {
             sessionStorage.setItem("AUTH_SESSION_TOKEN", res.sessionToken);
             sessionStorage.setItem("AUTH_EXPIRES_AT", String(res.expiraEm || 0));
           }

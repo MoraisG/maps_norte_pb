@@ -148,7 +148,15 @@ const U = {
 // --- 3. SUPERVISOR: gestão sim, usuários não; auditoria só de territórios e sem e-mails ---
 {
   const a = criarAmbiente();
-  assert.strictEqual(a.chamar("sara@exemplo.test", "gestao/dashboard").sucesso, true);
+  const painelSup = a.chamar("sara@exemplo.test", "gestao/dashboard");
+  assert.strictEqual(painelSup.sucesso, true);
+  // Achado F2 do scan: o histórico recente do painel não pode levar os e-mails dos dirigentes
+  assert.ok(painelSup.historicoRecente.length > 0, "histórico recente presente");
+  assert.ok(!JSON.stringify(painelSup.historicoRecente).includes("@"), "nenhum e-mail no histórico para o supervisor");
+  const painelSupAdmin = a.chamar("sara@exemplo.test", "admin/dashboard");
+  assert.ok(!JSON.stringify(painelSupAdmin.historicoRecente || []).includes("@"), "nem pela rota admin/dashboard");
+  const painelAdmin = a.chamar("root@exemplo.test", "admin/dashboard");
+  assert.ok(painelAdmin.historicoRecente.some(h => h.email === "bruno@exemplo.test"), "o ADMIN continua vendo os e-mails");
   assert.strictEqual(a.chamar("sara@exemplo.test", "relatorios/ano-servico").sucesso, true);
   assert.strictEqual(a.chamar("sara@exemplo.test", "admin/usuarios/listar").codigo, 403);
   assert.strictEqual(a.chamar("sara@exemplo.test", "admin/territorios/designar", { numeroTerritorio: 3, emailDirigente: "ana@exemplo.test", dataInicio: "2026-11-14" }).codigo, 403);
