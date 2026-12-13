@@ -48,7 +48,8 @@ const FilaEscrita = {
       try {
         return await ApiClient.request(rota, payload);
       } catch (erro) {
-        if (!erro || !erro.semRede) throw erro;
+        // Sem rede ou sem sessão (vencida com o app aberto, spec 09 / L5): guarda para depois do login
+        if (!erro || !(erro.semRede || erro.semSessao)) throw erro;
       }
     }
     await this.enfileirar(rota, payload, chave, email);
@@ -129,7 +130,7 @@ const FilaEscrita = {
             resultado.restantes = pendentes.length - i;
             break;
           }
-        } else if (erro && erro.codigo === 401) {
+        } else if (erro && (erro.codigo === 401 || erro.semSessao)) {
           // Sessão vencida: mantém tudo na fila; o envio continua depois do novo login
           resultado.restantes = pendentes.length - i;
           resultado.precisaLogin = true;

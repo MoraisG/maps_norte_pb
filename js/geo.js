@@ -374,6 +374,114 @@ const Geo = {
     }
     if (melhor) melhor.direcao = Geo.direcaoCardeal(lat, lng, melhor.ponto.lat, melhor.ponto.lng);
     return melhor;
+  },
+
+  /** Caixa [sul, oeste, norte, leste] de uma lista de [lat, lng]. */
+  caixaDePontos(pontos) {
+    const c = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const p of pontos || []) {
+      if (p[0] < c[0]) c[0] = p[0];
+      if (p[1] < c[1]) c[1] = p[1];
+      if (p[0] > c[2]) c[2] = p[0];
+      if (p[1] > c[3]) c[3] = p[1];
+    }
+    return c;
+  },
+
+  /** Comprimento em metros de uma linha [[lat, lng], ...]. */
+  comprimentoLinhaMetros(pontos) {
+    let soma = 0;
+    for (let i = 1; i < (pontos || []).length; i++) {
+      soma += Geo.distanciaMetros(pontos[i - 1][0], pontos[i - 1][1], pontos[i][0], pontos[i][1]);
+    }
+    return soma;
+  },
+
+  /**
+   * Spec 09: índice espacial simples, em grade de células de ~`tamanhoMetros` (ex.: 500 m).
+   * caixas = [[sul, oeste, norte, leste], ...] (a posição na lista é o identificador do item).
+   * Cada item entra em todas as células que a sua caixa toca.
+   */
+  criarGradeEspacial(caixas, tamanhoMetros = 500) {
+    let latSoma = 0, cont = 0;
+    for (const c of caixas) if (isFinite(c[0]) && isFinite(c[2])) { latSoma += (c[0] + c[2]) / 2; cont++; }
+    const latRef = cont ? latSoma / cont : 0;
+    const dLat = tamanhoMetros / 111320;
+    const dLng = tamanhoMetros / (111320 * Math.max(0.01, Math.cos(latRef * Math.PI / 180)));
+    const celulas = new Map();
+    caixas.forEach((c, id) => {
+      if (!isFinite(c[0]) || !isFinite(c[1]) || !isFinite(c[2]) || !isFinite(c[3])) return;
+      for (let i = Math.floor(c[0] / dLat); i <= Math.floor(c[2] / dLat); i++) {
+        for (let j = Math.floor(c[1] / dLng); j <= Math.floor(c[3] / dLng); j++) {
+          const chave = i + ":" + j;
+          if (!celulas.has(chave)) celulas.set(chave, []);
+          celulas.get(chave).push(id);
+        }
+      }
+    });
+    return { dLat, dLng, caixas, celulas };
+  },
+
+  /** Identificadores (em ordem crescente) dos itens cuja caixa cruza a caixa pedida. */
+  buscarNaGrade(grade, caixa) {
+    if (!grade || !caixa) return [];
+    const achados = new Set();
+    const [s, o, n, l] = caixa;
+    const i0 = Math.floor(s / grade.dLat), i1 = Math.floor(n / grade.dLat);
+    const j0 = Math.floor(o / grade.dLng), j1 = Math.floor(l / grade.dLng);
+    // Área pedida maior que a grade inteira (zoom muito afastado): percorre as células existentes
+    if ((i1 - i0 + 1) * (j1 - j0 + 1) > grade.celulas.size) {
+      for (const lista of grade.celulas.values()) for (const id of lista) achados.add(id);
+    } else {
+      for (let i = i0; i <= i1; i++) {
+        for (let j = j0; j <= j1; j++) {
+          for (const id of grade.celulas.get(i + ":" + j) || []) achados.add(id);
+        }
+      }
+    }
+    return Array.from(achados).filter(id => {
+      const c = grade.caixas[id];
+      return c[0] <= n && c[2] >= s && c[1] <= l && c[3] >= o;
+    }).sort((a, b) => a - b);
+  },
+
+  /**
+   * Spec 09: escolha gulosa de rótulos sem sobreposição (caixas em pixels, centradas em x, y).
+   * candidatos = [{ id, x, y, largura, altura, fixo?, grupo?, ordem?, comprimento?, nome? }]
+   * - fixo: sempre entra (ex.: números de quadra e de território já visíveis) e vira obstáculo;
+   * - depois, maior `grupo` primeiro (ex.: 2 = quadra, 1 = via), menor `ordem` (classe da via
+   *   mais importante) e maior `comprimento` (trecho mais longo);
+   * - um rótulo por `nome`: os demais trechos com o mesmo nome só entram se o melhor colidir.
+   * opcoes.margem: folga em pixels entre caixas; opcoes.largura/altura: área visível (descarta
+   * rótulo que sairia dela). Devolve os ids escolhidos, na ordem de prioridade.
+   */
+  escolherRotulosSemColisao(candidatos, opcoes = {}) {
+    const margem = Number(opcoes.margem) || 0;
+    const ordenados = (candidatos || []).map((c, i) => ({ c, i })).sort((a, b) =>
+      (Boolean(b.c.fixo) - Boolean(a.c.fixo)) ||
+      ((Number(b.c.grupo) || 0) - (Number(a.c.grupo) || 0)) ||
+      ((Number(a.c.ordem) || 0) - (Number(b.c.ordem) || 0)) ||
+      ((Number(b.c.comprimento) || 0) - (Number(a.c.comprimento) || 0)) ||
+      (a.i - b.i)
+    ).map(x => x.c);
+    const postos = [];
+    const nomes = new Set();
+    const escolhidos = [];
+    const caixa = c => [c.x - c.largura / 2 - margem, c.y - c.altura / 2 - margem, c.x + c.largura / 2 + margem, c.y + c.altura / 2 + margem];
+    const cruza = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+    for (const c of ordenados) {
+      const cx = caixa(c);
+      if (!c.fixo) {
+        if (c.nome && nomes.has(c.nome)) continue;
+        if (opcoes.largura && (cx[0] + margem < 0 || cx[2] - margem > opcoes.largura)) continue;
+        if (opcoes.altura && (cx[1] + margem < 0 || cx[3] - margem > opcoes.altura)) continue;
+        if (postos.some(p => cruza(p, cx))) continue;
+      }
+      postos.push(cx);
+      if (c.nome) nomes.add(c.nome);
+      escolhidos.push(c.id);
+    }
+    return escolhidos;
   }
 };
 

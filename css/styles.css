@@ -1,6 +1,18 @@
 /* ==========================================================================
    Google Material Design 3 — Minimalist PWA Styles (Gestão de Territórios)
    ========================================================================== */
+
+/* Inter variável (400–700, subconjunto latino), hospedada no próprio site e guardada pelo service
+   worker (spec 08 / Q8, spec 09 / L10). Licença: SIL Open Font License 1.1 (assets/fonts/OFL-Inter.txt). */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../assets/fonts/inter-latin-var.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 :root {
   --m3-surface: #f8fafc;
   --m3-surface-container: #ffffff;
@@ -149,7 +161,9 @@ body {
   box-shadow: 0 4px 16px rgba(60, 64, 67, 0.15) !important;
 }
 .leaflet-container {
-  background: #eef2f6;
+  /* Cor de papel sempre por baixo dos ladrilhos (spec 09 / Q2): o que carrega cobre; o que falha
+     (sem rede) deixa papel, e não o cinza de "mapa que não carregou" */
+  background: #f3efe6;
   font-family: inherit;
   /* As camadas do Leaflet usam z-index 400+: sem isolar, o mapa geral fica por cima das modais (z-50) */
   isolation: isolate;
@@ -187,20 +201,22 @@ body {
   color: #475569;
   -webkit-text-stroke-width: 2.5px;
 }
-/* Nome das estradas rurais (vias-rurais.geojson): só a partir do zoom 14 (classe posta por js/map.js) */
+/* Nome das ruas e estradas (vias.geojson). js/map.js escolhe quais aparecem (sem sobreposição) e
+   a partir de qual zoom: 14 no cartão rural, 16 no urbano e no mapa geral */
 .rotulo-mapa > .rotulo-via {
-  display: none;
   font-size: 11px;
   font-weight: 600;
   font-style: italic;
   color: #57351a;
   -webkit-text-stroke-width: 2.5px;
 }
-.vias-nomes-visiveis .rotulo-mapa > .rotulo-via {
-  display: block;
+.rotulo-mapa > .rotulo-via.urbana {
+  font-style: normal;
+  font-weight: 600;
+  color: #44403c;
 }
 
-/* Fundo "Sem mapa": nenhum ladrilho (uso sem internet); cor neutra de papel */
+/* Fundo "Sem mapa": nenhum ladrilho (uso sem internet); a mesma cor de papel do contêiner */
 .leaflet-container.mapa-sem-fundo {
   background: #f3efe6;
 }
@@ -652,6 +668,59 @@ body {
 .faixa-fila[hidden],
 .faixa-fila-acao[hidden] {
   display: none;
+}
+/* Spec 09 / L5: modo local com o aparelho "online" — botão para voltar ao login sem recarregar */
+.faixa-reconexao {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0.5rem 1rem;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  background-color: #d3e3fd;
+  border-bottom: 1px solid #a8c7fa;
+  color: #041e49;
+}
+.faixa-reconexao[hidden] {
+  display: none;
+}
+.faixa-reconexao p {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+.faixa-reconexao-acao {
+  flex: none;
+  padding: 0.375rem 0.875rem;
+  border-radius: 9999px;
+  background-color: #0b57d0;
+  color: #ffffff;
+  font-weight: 600;
+}
+/* Tela de login sem o botão do Google: abrir sem internet ou orientação */
+.login-sem-internet {
+  margin-top: 1.25rem;
+  padding: 0.875rem 1rem;
+  border-radius: 1rem;
+  background-color: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  color: #334155;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  text-align: center;
+}
+.login-sem-internet[hidden],
+.login-sem-internet-acao[hidden] {
+  display: none;
+}
+.login-sem-internet-acao {
+  margin-top: 0.75rem;
+  padding: 0.5rem 1.25rem;
+  border-radius: 9999px;
+  background-color: #0b57d0;
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 0.8125rem;
 }
 .faixa-offline {
   background-color: #3c4043;

@@ -145,4 +145,56 @@ assert.deepStrictEqual(r.faces.map(f => Math.round(f.area)).sort((a, b) => a - b
   assert.strictEqual(Geo.pontoMaisProximo(-26.2, -52.67, []), null);
 }
 
+// --- Spec 09: índice espacial em grade (vias da área visível) ---
+{
+  const caixas = [
+    Geo.caixaDePontos([[-26.10, -52.60], [-26.101, -52.61]]),   // 0: ~1 km, atravessa duas células
+    Geo.caixaDePontos([[-26.25, -52.90], [-26.25, -52.91]]),    // 1: longe
+    Geo.caixaDePontos([[-26.1005, -52.6055], [-26.1006, -52.6056]]), // 2: pequeno, dentro da área do 0
+    [Infinity, Infinity, -Infinity, -Infinity]                  // 3: vazio (ignorado)
+  ];
+  assert.deepStrictEqual(caixas[0], [-26.101, -52.61, -26.10, -52.60]);
+  const grade = Geo.criarGradeEspacial(caixas, 500);
+  assert.ok(Math.abs(grade.dLat * 111320 - 500) < 1e-6, "célula de 500 m");
+  assert.deepStrictEqual(Geo.buscarNaGrade(grade, [-26.102, -52.607, -26.099, -52.603]), [0, 2]);
+  assert.deepStrictEqual(Geo.buscarNaGrade(grade, [-26.26, -52.92, -26.24, -52.89]), [1]);
+  assert.deepStrictEqual(Geo.buscarNaGrade(grade, [-26.00, -52.50, -25.99, -52.49]), [], "área sem vias");
+  assert.deepStrictEqual(Geo.buscarNaGrade(grade, [-30, -60, -20, -40]), [0, 1, 2], "área enorme: todos (sem varrer milhões de células)");
+  assert.ok(Math.abs(Geo.comprimentoLinhaMetros([[-26.1, -52.6], [-26.1, -52.61]]) - 999) < 5, "comprimento ~1 km");
+}
+
+// --- Spec 09: rótulos sem sobreposição (passada gulosa por caixas em pixels) ---
+{
+  const r = (id, x, y, extra) => Object.assign({ id, x, y, largura: 60, altura: 14 }, extra);
+  // Quadra fixa sempre entra; nome de rua que cairia em cima dela fica de fora
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([
+    r("rua", 100, 100, { grupo: 1, nome: "Rua A" }),
+    r("quadra", 105, 102, { fixo: true, largura: 16 })
+  ]), ["quadra"]);
+  // Prioridade: classe maior (ordem menor) vence; depois o trecho mais longo
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([
+    r("residencial", 100, 100, { grupo: 1, ordem: 6, comprimento: 900, nome: "Rua B" }),
+    r("tronco", 110, 104, { grupo: 1, ordem: 1, comprimento: 100, nome: "BR-158" })
+  ]), ["tronco"]);
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([
+    r("curto", 100, 100, { grupo: 1, ordem: 6, comprimento: 100, nome: "Rua C" }),
+    r("longo", 110, 104, { grupo: 1, ordem: 6, comprimento: 800, nome: "Rua D" })
+  ]), ["longo"]);
+  // Um rótulo por nome; o segundo trecho do mesmo nome só entra se o melhor colidir
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([
+    r("e1", 100, 100, { grupo: 1, nome: "Rua E", comprimento: 500 }),
+    r("e2", 400, 300, { grupo: 1, nome: "Rua E", comprimento: 300 })
+  ]), ["e1"]);
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([
+    r("q", 100, 100, { fixo: true }),
+    r("e1", 100, 100, { grupo: 1, nome: "Rua E", comprimento: 500 }),
+    r("e2", 400, 300, { grupo: 1, nome: "Rua E", comprimento: 300 })
+  ]), ["q", "e2"]);
+  // Caixas afastadas convivem; a margem também separa; fora da tela é descartado
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([r("a", 100, 100), r("b", 100, 120)]), ["a", "b"]);
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([r("a", 100, 100), r("b", 100, 116)], { margem: 3 }), ["a"]);
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([r("borda", 10, 100), r("dentro", 300, 100)], { largura: 800, altura: 600 }), ["dentro"]);
+  assert.deepStrictEqual(Geo.escolherRotulosSemColisao([]), []);
+}
+
 console.log("GEOMETRIA E QUADRAS: TODOS OS TESTES PASSARAM.");

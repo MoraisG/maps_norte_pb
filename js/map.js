@@ -33,22 +33,27 @@ const MapaTerritorios = {
   CHAVE_ESRI: "",
   FALHAS_SATELITE_PARA_DESISTIR: 4,
   ZOOM_MIN_DETALHES: 15,          // quadras numeradas e pinos de prédios só a partir deste zoom
-  VERSAO_QUADRAS_GEO: 31,         // manter igual à VERSAO de sw.js (vale também para vias-rurais.geojson)
-  ZOOM_MIN_NOMES_VIAS: 14,        // nomes das estradas rurais só a partir deste zoom
+  VERSAO_QUADRAS_GEO: 32,         // manter igual à VERSAO de sw.js (vale também para vias.geojson)
+  ZOOM_MIN_NOMES_VIAS: 14,        // nomes das estradas no cartão rural só a partir deste zoom
+  ZOOM_MIN_NOMES_VIAS_URBANO: 16, // nomes das ruas no cartão urbano e no mapa geral (spec 09)
+  TAMANHO_CELULA_VIAS_M: 500,     // células do índice espacial das vias (spec 09)
+  COR_VIA_URBANA: "#78716c",
   ATRIBUICAO_OSM: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors',
   _localizacao: new Map(),        // mapa -> estado do "minha posição" (GPS)
   _mapasComCamadas: [],           // [{ map, camadas }] para sincronizar a preferência entre os mapas
   rotulosLayerGroup: null,
   quadrasGeoLayer: null,          // mapa geral
   modalQuadrasGeoLayer: null,     // mapa do cartão
-  modalViasRuraisLayer: null,     // estradas do OSM no cartão rural (vias-rurais.geojson)
+  modalViasLayer: null,           // ruas e estradas do OSM no cartão (vias.geojson)
+  viasLayer: null,                // ruas e estradas do OSM no mapa geral (de perto)
   abaModal: "cartao",             // aba da janela do cartão: cartao | quadras | predios
   modalPontosRuraisLayer: null,   // casas do interior (aba PontosRurais; só para quem está com o cartão)
   _rendererPontos: null,
   _controlePontos: null,
-  _rendererVias: null,
-  _viasRurais: null,              // Map(numeroTerritorio → [via])
-  _viasRuraisPromessa: null,
+  _vias: null,                    // { vias: [via], grade } (ver indexarVias)
+  _viasPromessa: null,
+  _estadoVias: new Map(),         // mapa -> trechos desenhados, nomes e estilo (rural/urbano)
+  _rotulosQuadrasMapa: [],        // números de quadra visíveis no mapa geral (obstáculos dos nomes de rua)
   modalContextoLayer: null,       // máscara do entorno + territórios vizinhos
   minimapa: null,
   minimapaLayer: null,
@@ -77,7 +82,9 @@ const MapaTerritorios = {
 
     this.criarPainesRotulos(this.map);
     this.layerGroup = L.featureGroup().addTo(this.map);
-    this.quadrasGeoLayer = L.layerGroup().addTo(this.map);
+    // Quadras e vias levam o crédito do OSM: aparece também sobre o satélite e o "Sem mapa" (spec 09 / L12)
+    this.quadrasGeoLayer = L.layerGroup([], { attribution: this.ATRIBUICAO_OSM }).addTo(this.map);
+    this.viasLayer = this.criarCamadaVias(this.map);
     this.prediosLayerGroup = L.featureGroup();
     this.rotulosLayerGroup = L.layerGroup().addTo(this.map);
     // Sem sobreposição "Quadras numeradas" aqui: no mapa geral os números são controlados
@@ -102,11 +109,15 @@ const MapaTerritorios = {
       this.atualizarRotulos(this.map, this._rotulosTerritorios);
       this.atualizarDetalhesPorZoom();
     });
-    this.map.on("moveend", () => this.atualizarQuadrasGeoMapaGeral());
+    this.map.on("moveend", () => {
+      this.atualizarQuadrasGeoMapaGeral();
+      this.atualizarViasVisiveis(this.map);
+    });
     this.map.on("popupclose", () => this.limparSelecao());
 
     this.renderizarLegenda();
     this.carregarQuadrasGeo().then(() => this.atualizarQuadrasGeoMapaGeral());
+    this.carregarVias().then(() => this.atualizarViasVisiveis(this.map));
     this.inicializado = true;
   },
 
@@ -127,12 +138,11 @@ const MapaTerritorios = {
     // Ordem de inclusão = ordem de desenho: entorno, território + prédios, quadras numeradas, alfinetes
     this.modalContextoLayer = L.layerGroup().addTo(this.modalMap);
     this.modalLayerGroup = L.featureGroup().addTo(this.modalMap);
-    this.modalQuadrasGeoLayer = L.layerGroup().addTo(this.modalMap);
+    this.modalQuadrasGeoLayer = L.layerGroup([], { attribution: this.ATRIBUICAO_OSM }).addTo(this.modalMap);
     this.quadrasLayerGroup = L.featureGroup().addTo(this.modalMap);
-    // Estradas rurais: canvas num pane abaixo dos polígonos (leve com centenas de trechos).
+    // Ruas e estradas: canvas em panes abaixo dos polígonos (leve com centenas de trechos).
     // O grupo leva o crédito do OSM, que assim aparece também sobre o satélite e o "Sem mapa".
-    this._rendererVias = L.canvas({ pane: "viasRurais", padding: 0.3 });
-    this.modalViasRuraisLayer = L.layerGroup([], { attribution: this.ATRIBUICAO_OSM }).addTo(this.modalMap);
+    this.modalViasLayer = this.criarCamadaVias(this.modalMap);
     // Casas do interior: canvas num pane próprio, acima dos territórios e clicável
     const panePontos = this.modalMap.createPane("pontosRurais");
     panePontos.style.zIndex = 610;
@@ -140,16 +150,17 @@ const MapaTerritorios = {
     this.modalPontosRuraisLayer = L.layerGroup().addTo(this.modalMap);
     this.criarCamadasBase(this.modalMap, {
       "Quadras numeradas": this.modalQuadrasGeoLayer,
-      "Estradas (rurais)": this.modalViasRuraisLayer,
+      "Ruas e estradas": this.modalViasLayer,
       "Casas (rurais)": this.modalPontosRuraisLayer
     });
     this.criarMinimapa(this.modalMap);
 
-    this.modalMap.on("zoomend", () => {
-      this.atualizarRotulos(this.modalMap, this._rotulosModal);
-      this.atualizarNomesVias(this.modalMap);
-    });
-    this.atualizarNomesVias(this.modalMap);
+    // zoomend vem antes de moveend: os números de quadra já estão decididos quando os nomes de rua
+    // são escolhidos (eles têm prioridade na passada de colisão)
+    this.modalMap.on("zoomend", () => this.atualizarRotulos(this.modalMap, this._rotulosModal));
+    this.modalMap.on("moveend", () => this.atualizarViasVisiveis(this.modalMap));
+    // Ligar/desligar "Ruas e estradas" no seletor também mostra/esconde os nomes
+    this.modalMap.on("overlayadd overlayremove", () => this.atualizarNomesVias(this.modalMap));
     this.modalMap.on("click", evento => this.aoClicarMapaModal(evento));
     this.modalInicializado = true;
   },
@@ -167,7 +178,8 @@ const MapaTerritorios = {
       pane.style.zIndex = zIndex;
       pane.style.pointerEvents = "none";
     };
-    criar("viasRurais", 350);       // estradas rurais (canvas), acima do fundo e abaixo dos territórios (400)
+    criar("viasContorno", 345);     // contorno claro das vias (canvas), por baixo do traço
+    criar("vias", 350);             // ruas e estradas (canvas), acima do fundo e abaixo dos territórios (400)
     criar("quadrasGeo", 420);       // contornos das quadras, acima dos territórios (400)
     criar("nomesRuas", 450);        // nomes de rua da camada base acima dos polígonos
     criar("rotulosQuadras", 590);   // números das quadras, abaixo dos pinos/alfinetes (600)
@@ -201,12 +213,15 @@ const MapaTerritorios = {
       "Ruas": ladrilhoOsm(),
       // No satélite, os nomes das vias vêm num ladrilho transparente desenhado acima dos polígonos
       "Satélite": grupoSatelite,
-      // Sem ladrilhos: fundo neutro para usar sem internet (estradas rurais, contorno e "minha posição")
+      // Sem ladrilhos: fundo neutro para usar sem internet (ruas e estradas, contorno e "minha posição")
       "Sem mapa": this.criarFundoNeutro()
     };
   },
 
-  /** Camada vazia que só troca a cor de fundo do mapa enquanto está ativa. */
+  /**
+   * Camada vazia que marca o contêiner enquanto está ativa. A cor de papel agora fica sempre por
+   * baixo dos ladrilhos (.leaflet-container, spec 09 / Q2); a classe continua para o CSS.
+   */
   criarFundoNeutro() {
     const FundoNeutro = L.Layer.extend({
       onAdd(map) { map.getContainer().classList.add("mapa-sem-fundo"); },
@@ -763,6 +778,7 @@ const MapaTerritorios = {
   atualizarQuadrasGeoMapaGeral() {
     if (!this.map || !this.quadrasGeoLayer) return;
     this.quadrasGeoLayer.clearLayers();
+    this._rotulosQuadrasMapa = [];
     if (!this._quadrasGeo || this.map.getZoom() < this.ZOOM_MIN_DETALHES) return;
     const toggle = document.getElementById("toggle-map-quadras");
     const comNumeros = toggle ? toggle.checked : this.lerPreferenciaNumerosQuadras();
@@ -775,6 +791,7 @@ const MapaTerritorios = {
     const rotulos = [];
     this.desenharQuadrasGeo(this.quadrasGeoLayer, visiveis, rotulos, comNumeros);
     this.atualizarRotulos(this.map, rotulos);
+    this._rotulosQuadrasMapa = rotulos;
   },
 
   /** Mapa do cartão: todas as quadras do território aberto. */
@@ -790,50 +807,64 @@ const MapaTerritorios = {
       rotulos.forEach(r => { r.quadra = true; });
       this._rotulosModal = this._rotulosModal.concat(rotulos);
       this.atualizarRotulos(this.modalMap, this._rotulosModal);
+      this.atualizarNomesVias(this.modalMap);
     });
   },
 
   /**
    * ==========================================================================
-   * ESTRADAS RURAIS (vias-rurais.geojson, gerado por scripts/rurais/gerar-vias-rurais.js)
+   * RUAS E ESTRADAS (vias.geojson, gerado por scripts/rurais/gerar-vias-rurais.js --todos)
    * Dados públicos do OpenStreetMap, guardados pelo service worker: funcionam sem internet.
+   * Cada trecho está uma vez no arquivo (spec 09 / Q1); o app desenha os trechos da área visível,
+   * achados por um índice em grade, no cartão (qualquer território) e no mapa geral (de perto).
    * Desenhadas em canvas, sem interação (o clique atravessa até o mapa).
    * ==========================================================================
    */
-  carregarViasRurais() {
-    if (!this._viasRuraisPromessa) {
-      this._viasRuraisPromessa = fetch(`vias-rurais.geojson?v=${this.VERSAO_QUADRAS_GEO}`)
+  // Classes do OSM da mais importante para a menos importante (mesma ordem do gerador)
+  CLASSES_VIA: ["motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential",
+    "living_street", "road", "service", "track"],
+
+  carregarVias() {
+    if (!this._viasPromessa) {
+      this._viasPromessa = fetch(`vias.geojson?v=${this.VERSAO_QUADRAS_GEO}`)
         .then(resposta => (resposta.ok ? resposta.json() : Promise.reject(new Error(`HTTP ${resposta.status}`))))
-        .then(geo => { this._viasRurais = this.indexarViasRurais(geo); })
+        .then(geo => { this._vias = this.indexarVias(geo); })
         .catch(() => {
-          // Sem o arquivo o cartão segue só com o fundo e o contorno; tenta de novo na próxima abertura
-          this._viasRurais = new Map();
-          this._viasRuraisPromessa = null;
+          // Sem o arquivo o mapa segue só com o fundo e o contorno; tenta de novo na próxima abertura
+          this._vias = this.indexarVias(null);
+          this._viasPromessa = null;
         });
     }
-    return this._viasRuraisPromessa || Promise.resolve();
+    return this._viasPromessa || Promise.resolve();
   },
 
-  /** Map(numeroTerritorio → [{ classe, nome, superficie, pontos: [[lat, lng], ...] }]) */
-  indexarViasRurais(geo) {
-    const indice = new Map();
+  /**
+   * { vias: [{ id, classe, ordem, nome, superficie, pontos: [[lat, lng], ...], comprimento }], grade }
+   * grade: índice espacial (Geo.criarGradeEspacial) com a caixa de cada trecho.
+   */
+  indexarVias(geo) {
+    const vias = [];
     for (const f of (geo && geo.features) || []) {
       const p = f.properties || {};
       const g = f.geometry || {};
       if (g.type !== "LineString" || !Array.isArray(g.coordinates) || g.coordinates.length < 2) continue;
-      const numero = Number(p.NUM_TERR);
-      if (!indice.has(numero)) indice.set(numero, []);
-      indice.get(numero).push({
-        classe: String(p.h || ""),
+      const pontos = g.coordinates.map(c => [c[1], c[0]]);
+      const classe = String(p.h || "");
+      const ordem = this.CLASSES_VIA.indexOf(classe.replace(/_link$/, ""));
+      vias.push({
+        id: vias.length,
+        classe,
+        ordem: ordem < 0 ? this.CLASSES_VIA.length : ordem,
         nome: String(p.n || ""),
         superficie: String(p.s || ""),
-        pontos: g.coordinates.map(c => [c[1], c[0]])
+        pontos,
+        comprimento: Geo.comprimentoLinhaMetros(pontos)
       });
     }
-    return indice;
+    return { vias, grade: Geo.criarGradeEspacial(vias.map(v => Geo.caixaDePontos(v.pontos)), this.TAMANHO_CELULA_VIAS_M) };
   },
 
-  /** Estilo da estrada: asfalto mais grosso; terra em marrom tracejado; carreador fino. */
+  /** Estilo da estrada rural: asfalto mais grosso; terra em marrom tracejado; carreador fino. */
   estiloVia(via) {
     const terra = /^(unpaved|dirt|earth|ground|gravel|fine_gravel|compacted|sand|grass|mud|pebblestone|rock)$/.test(via.superficie);
     const c = via.classe.replace(/_link$/, "");
@@ -845,44 +876,152 @@ const MapaTerritorios = {
     return { color: terra ? "#92400e" : "#57534e", weight: 3, dashArray: terra ? "7 5" : null };
   },
 
-  /** Desenha as estradas do território aberto no cartão — só para território rural (tipo da BASE). */
-  renderizarViasRuraisModal(t) {
-    if (!this.modalViasRuraisLayer) return;
-    this.modalViasRuraisLayer.clearLayers();
-    if (!t || !this.ehRural(t)) return;
+  /** Estilo urbano (spec 09): traço cinza fino, para não brigar com quadras e ladrilhos. */
+  estiloViaUrbana() {
+    return { color: this.COR_VIA_URBANA, weight: 1.5, dashArray: null };
+  },
+
+  /**
+   * Grupo de vias de um mapa: dois canvas (contorno claro por baixo, traço por cima), para o
+   * contorno de um trecho novo nunca cobrir o traço de outro já desenhado.
+   */
+  criarCamadaVias(map) {
+    const grupo = L.layerGroup([], { attribution: this.ATRIBUICAO_OSM }).addTo(map);
+    this._estadoVias.set(map, {
+      grupo,
+      rendererContorno: L.canvas({ pane: "viasContorno", padding: 0.3 }),
+      renderer: L.canvas({ pane: "vias", padding: 0.3 }),
+      desenhadas: new Map(),   // id do trecho -> [contorno, traço]
+      nomes: [],               // marcadores dos nomes em exibição
+      estilo: "urbano",        // estilo pedido: rural | urbano
+      estiloDesenhado: "urbano",
+      ativo: map !== this.modalMap   // no cartão, só depois de abrir um território
+    });
+    return grupo;
+  },
+
+  /** Desenha as vias em volta do território aberto no cartão, com o estilo do tipo dele. */
+  renderizarViasModal(t) {
+    const estado = this._estadoVias.get(this.modalMap);
+    if (!estado) return;
+    estado.estilo = t && this.ehRural(t) ? "rural" : "urbano";
+    estado.ativo = Boolean(t);
+    if (!t) { this.atualizarViasVisiveis(this.modalMap); return; }
     const numero = Number(t.numero);
-    this.carregarViasRurais().then(() => {
-      if (numero !== this.territorioModalAtual || !this._viasRurais) return;
-      this.modalViasRuraisLayer.clearLayers();
-      const vias = this._viasRurais.get(numero) || [];
-      const base = { renderer: this._rendererVias, interactive: false, lineCap: "round", lineJoin: "round" };
-      // Contorno claro por baixo: contraste sobre o satélite e sobre o fundo neutro
-      for (const via of vias) {
-        const e = this.estiloVia(via);
-        this.modalViasRuraisLayer.addLayer(L.polyline(via.pontos, Object.assign({}, base, { color: "#ffffff", weight: e.weight + 2.5, opacity: 0.8 })));
-      }
-      for (const via of vias) {
-        this.modalViasRuraisLayer.addLayer(L.polyline(via.pontos, Object.assign({}, base, this.estiloVia(via), { opacity: 0.95 })));
-      }
-      // Nome de cada estrada uma vez, no meio do trecho mais longo com aquele nome
-      const maisLongo = new Map();
-      for (const via of vias) {
-        if (!via.nome) continue;
-        const atual = maisLongo.get(via.nome);
-        if (!atual || via.pontos.length > atual.pontos.length) maisLongo.set(via.nome, via);
-      }
-      for (const via of maisLongo.values()) {
-        const meio = via.pontos[Math.floor(via.pontos.length / 2)];
-        this.modalViasRuraisLayer.addLayer(this.criarRotulo(meio[0], meio[1], via.nome, "rotulo-via", "rotulosQuadras"));
-      }
-      this.atualizarNomesVias(this.modalMap);
+    this.carregarVias().then(() => {
+      if (numero !== this.territorioModalAtual) return;
+      this.atualizarViasVisiveis(this.modalMap);
     });
   },
 
-  /** Nomes das estradas só de perto (classe no contêiner; o CSS esconde abaixo do zoom mínimo). */
+  /**
+   * Mantém desenhados só os trechos da área visível (com folga): tira os que saíram, inclui os
+   * que entraram. No mapa geral, só a partir de ZOOM_MIN_DETALHES. Depois escolhe os nomes.
+   */
+  atualizarViasVisiveis(map) {
+    const estado = this._estadoVias.get(map);
+    if (!estado || !map) return;
+    const ativo = estado.ativo && Boolean(this._vias) && (map === this.modalMap || map.getZoom() >= this.ZOOM_MIN_DETALHES);
+    let alvo = new Set();
+    if (ativo) {
+      const b = map.getBounds().pad(0.25);
+      alvo = new Set(Geo.buscarNaGrade(this._vias.grade, [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()]));
+    }
+    // Outro cartão com outro tipo (rural/urbano): redesenha tudo no estilo novo
+    if (estado.estiloDesenhado !== estado.estilo) {
+      for (const camadas of estado.desenhadas.values()) camadas.forEach(c => estado.grupo.removeLayer(c));
+      estado.desenhadas.clear();
+      estado.estiloDesenhado = estado.estilo;
+    }
+    for (const [id, camadas] of estado.desenhadas) {
+      if (alvo.has(id)) continue;
+      camadas.forEach(c => estado.grupo.removeLayer(c));
+      estado.desenhadas.delete(id);
+    }
+    const rural = estado.estilo === "rural";
+    const base = { interactive: false, lineCap: "round", lineJoin: "round" };
+    for (const id of alvo) {
+      if (estado.desenhadas.has(id)) continue;
+      const via = this._vias.vias[id];
+      const e = rural ? this.estiloVia(via) : this.estiloViaUrbana();
+      // Contorno claro por baixo: contraste sobre o satélite e sobre o fundo de papel
+      const contorno = L.polyline(via.pontos, Object.assign({}, base, {
+        renderer: estado.rendererContorno, color: "#ffffff", weight: e.weight + (rural ? 2.5 : 1.5), opacity: rural ? 0.8 : 0.6
+      }));
+      const traco = L.polyline(via.pontos, Object.assign({}, base, e, { renderer: estado.renderer, opacity: 0.95 }));
+      estado.grupo.addLayer(contorno);
+      estado.grupo.addLayer(traco);
+      estado.desenhadas.set(id, [contorno, traco]);
+    }
+    this.atualizarNomesVias(map);
+  },
+
+  /** Caixa aproximada (px) de um rótulo de mapa já visível, como obstáculo para os nomes de rua. */
+  caixaRotuloVisivel(map, r) {
+    const el = r.marker.getElement && r.marker.getElement();
+    if (!el || el.classList.contains("rotulo-oculto")) return null;
+    const tamanho = this.tamanhoRotuloPorZoom(map.getZoom()) * (r.escala || 1.2);
+    const ponto = map.latLngToContainerPoint(r.marker.getLatLng());
+    return { x: ponto.x, y: ponto.y, largura: String(r.texto).length * tamanho * 0.62 + 4, altura: tamanho + 2 };
+  },
+
+  /**
+   * Nomes de rua sem sobreposição (spec 09): passada gulosa por caixas em pixels a cada
+   * zoom/movimento. Os números de quadra e de território visíveis entram primeiro, como
+   * obstáculos; depois as vias, da classe maior para a menor e do trecho mais longo para o mais
+   * curto; um nome por rua na área visível. Rurais a partir do zoom 14, urbanos a partir do 16.
+   */
   atualizarNomesVias(map) {
-    if (!map) return;
-    map.getContainer().classList.toggle("vias-nomes-visiveis", map.getZoom() >= this.ZOOM_MIN_NOMES_VIAS);
+    const estado = this._estadoVias.get(map);
+    if (!estado || !map) return;
+    for (const m of estado.nomes) estado.grupo.removeLayer(m);
+    estado.nomes = [];
+    const rural = estado.estilo === "rural";
+    const zoomMin = rural ? this.ZOOM_MIN_NOMES_VIAS : this.ZOOM_MIN_NOMES_VIAS_URBANO;
+    if (!estado.desenhadas.size || map.getZoom() < zoomMin || (map.hasLayer && !map.hasLayer(estado.grupo))) return;
+
+    const limites = map.getBounds();
+    const tamanhoTela = map.getSize();
+    const candidatos = [];
+    const rotulos = map === this.modalMap ? this._rotulosModal : this._rotulosTerritorios.concat(this._rotulosQuadrasMapa);
+    for (const r of rotulos || []) {
+      const caixa = this.caixaRotuloVisivel(map, r);
+      if (caixa) candidatos.push(Object.assign(caixa, { id: null, fixo: true }));
+    }
+    const TAMANHO_NOME_PX = 11;   // .rotulo-via (css/styles.css)
+    for (const id of estado.desenhadas.keys()) {
+      const via = this._vias.vias[id];
+      if (!via.nome) continue;
+      // Posições na tela (vértices e meios de segmento): tenta o meio do que está visível e, se
+      // colidir ou sair da tela, um quarto e três quartos do caminho
+      const posicoes = [];
+      via.pontos.forEach((p, i) => {
+        if (i > 0) {
+          const q = via.pontos[i - 1], m = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+          if (limites.contains(m)) posicoes.push(m);
+        }
+        if (limites.contains(p)) posicoes.push(p);
+      });
+      if (!posicoes.length) continue;
+      const indices = [Math.floor(posicoes.length / 2), Math.floor(posicoes.length / 4), Math.floor(posicoes.length * 3 / 4)];
+      for (const k of new Set(indices)) {
+        const ponto = posicoes[k];
+        const px = map.latLngToContainerPoint(ponto);
+        candidatos.push({
+          id: `${id}:${k}`, x: px.x, y: px.y, nome: via.nome, grupo: 1, ordem: via.ordem, comprimento: via.comprimento,
+          largura: via.nome.length * TAMANHO_NOME_PX * 0.6 + 6, altura: TAMANHO_NOME_PX + 4, lat: ponto[0], lng: ponto[1]
+        });
+      }
+    }
+    const porId = new Map(candidatos.filter(c => !c.fixo).map(c => [c.id, c]));
+    const escolhidos = Geo.escolherRotulosSemColisao(candidatos, { margem: 3, largura: tamanhoTela.x, altura: tamanhoTela.y });
+    for (const id of escolhidos) {
+      const c = porId.get(id);
+      if (!c) continue;
+      const marcador = this.criarRotulo(c.lat, c.lng, c.nome, rural ? "rotulo-via" : "rotulo-via urbana", "rotulosQuadras");
+      estado.grupo.addLayer(marcador);
+      estado.nomes.push(marcador);
+    }
   },
 
   /** Minimapa de localização no canto do mapa do cartão (some em telas estreitas, via CSS). */
@@ -1253,7 +1392,7 @@ const MapaTerritorios = {
     this.renderizarListaPrediosModal(t, pontos);
     this.renderizarQuadrasModal();
     this.renderizarQuadrasGeoModal();
-    this.renderizarViasRuraisModal(t);
+    this.renderizarViasModal(t);
     this.renderizarPontosRuraisModal(t);
     this.atualizarRotulos(this.modalMap, this._rotulosModal);
 

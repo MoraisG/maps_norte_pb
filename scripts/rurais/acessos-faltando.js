@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Spec 07 / Fase 3 — lista de "acessos faltando": casas do interior a mais de N metros de qualquer
- * estrada de vias-rurais.geojson. Serve de roteiro para traçar os acessos (OSM/JOSM ou QGIS) e
- * depois rodar de novo scripts/rurais/gerar-vias-rurais.js.
+ * estrada de vias.geojson. Serve de roteiro para traçar os acessos (OSM/JOSM ou QGIS) e
+ * depois rodar de novo scripts/rurais/gerar-vias-rurais.js --todos.
  *
  * Uso (na raiz do projeto, Node 18+; sem dependências):
  *   node scripts/rurais/acessos-faltando.js --pontos="<pontos-rurais.json fora do repo>" --saida="<pasta fora do repo>"
@@ -130,12 +130,12 @@ Casas do interior longe de qualquer estrada (spec 07 / Fase 3)
   --saida        pasta onde gravar acessos-faltando.csv e .geojson (fora do repositório)
   --limite       distância mínima até a estrada para entrar na lista, em metros (padrão 150)
   --territorios  só estes territórios
-  --vias         outro arquivo de vias (padrão: vias-rurais.geojson)
+  --vias         outro arquivo de vias (padrão: vias.geojson)
 `;
 
 function executar(argv, log) {
   const escrever = log || console.log;
-  const op = { limite: 150, vias: path.join(RAIZ, "vias-rurais.geojson"), territorios: null, pontos: "", saida: "" };
+  const op = { limite: 150, vias: path.join(RAIZ, "vias.geojson"), territorios: null, pontos: "", saida: "" };
   for (const a of argv) {
     const i = a.indexOf("="), chave = i >= 0 ? a.slice(0, i) : a, valor = i >= 0 ? a.slice(i + 1) : "";
     if (chave === "--pontos") op.pontos = path.resolve(valor);
