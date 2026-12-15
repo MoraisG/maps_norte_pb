@@ -1380,6 +1380,41 @@ const App = {
       </div>`).join("") : `<p class="p-3 text-[11px] text-slate-500">Nenhum território inativo.</p>`;
   },
 
+  /**
+   * Gera o link público (somente leitura) do cartão e entrega pelo menu de compartilhar do
+   * aparelho; sem ele, copia para a área de transferência.
+   */
+  async acaoCompartilharCartao(numero) {
+    const num = Number(numero);
+    let resposta;
+    try {
+      resposta = await ApiClient.request("territorios/compartilhar", { numeroTerritorio: num });
+    } catch (e) {
+      Utils.mostrarToast(e.message || "Não foi possível gerar o link.", "erro");
+      return;
+    }
+    const base = new URL("cartao.html", location.href);
+    const link = `${base.origin}${base.pathname}#c=${resposta.token}`;
+    const validade = new Date(resposta.expiraEm).toLocaleDateString("pt-BR");
+    const t = this.territorios.find(x => Number(x.numero) === num);
+    const titulo = `Território ${num}${t && t.bairro ? " — " + t.bairro : ""}`;
+
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: titulo, text: `Cartão do ${titulo} (válido até ${validade})`, url: link });
+        return;
+      } catch (e) {
+        if (e && e.name === "AbortError") return;   // a pessoa fechou o menu de compartilhar
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+      Utils.mostrarToast(`Link copiado! Válido até ${validade}.`);
+    } catch (e) {
+      window.prompt(`Copie o link do cartão (válido até ${validade}):`, link);
+    }
+  },
+
   async acaoInativarTerritorio(numero) {
     const t = this.territorios.find(x => Number(x.numero) === Number(numero));
     if (!t) return;
@@ -2770,6 +2805,7 @@ const ACOES_UI = {
   "quadras-salvar": () => App.acaoSalvarQuadras(),
   "mapa-alternar-rurais": () => MapaTerritorios.alternarVistaRurais(),
   "cartao-abrir": () => { if (MapaTerritorios.territorioModalAtual) MapaTerritorios.abrirCartaoImpressao(MapaTerritorios.territorioModalAtual); },
+  "cartao-compartilhar": () => { if (MapaTerritorios.territorioModalAtual) return App.acaoCompartilharCartao(MapaTerritorios.territorioModalAtual); },
   "cartao-imprimir": () => MapaTerritorios.imprimirCartao(),
   "cartao-fechar": () => MapaTerritorios.fecharCartaoImpressao()
 };

@@ -344,6 +344,11 @@ function rotearRequisicaoInterna(metodo, payload) {
       return processarInspecaoSeguraPlanilha(payload);
     }
 
+    // Rota Pública: cartão compartilhado por link assinado (sem login; ver responderCartaoPublico)
+    if (metodo === "POST" && rota === "publico/cartao") {
+      return responderCartaoPublico(payload);
+    }
+
     // 1. AUTENTICAÇÃO E VALIDAÇÃO DE SESSÃO
     const tokenSessao = String(payload.sessionToken || "").trim();
     const sessao = validarSessao(tokenSessao);
@@ -392,6 +397,10 @@ function rotearRequisicaoInterna(metodo, payload) {
       // --- DOMÍNIO: TERRITÓRIOS (PUBLICADOR + ADMIN) ---
       case "territorios/listar":
         return responderListagemTerritorios(usuario, payload);
+
+      case "territorios/compartilhar":
+        if (metodo !== "POST") return erroMetodoNaoPermitido();
+        return gerarLinkCartaoCompartilhado(usuario, payload);
 
       case "territorios/solicitar":
         if (metodo !== "POST") return erroMetodoNaoPermitido();
@@ -920,7 +929,8 @@ const PERMISSOES = {
   "territorios.devolverAlheio": ["ADMIN", "SUPERVISOR"],  // SUPERVISOR depende da ScriptProperty
   "territorios.foraDaFila": ["ADMIN"],
   "territorios.designar": ["ADMIN"],
-  "territorios.inativar": ["ADMIN"],                     // spec 03: inativar / reativar
+  "territorios.inativar": ["ADMIN"],
+  "territorios.compartilhar": ["ADMIN", "SUPERVISOR"],     // link público de qualquer cartão (o dirigente compartilha o seu)                     // spec 03: inativar / reativar
   "progresso.alheio": ["ADMIN"],                          // marcar prédio/quadra/casa de cartão alheio
   "pontos.verEnderecos": ["ADMIN"],
   "pontos.importar": ["ADMIN"],
@@ -2652,6 +2662,144 @@ function extrairTimestamp(valor) {
 
   const parsed = new Date(str);
   return isNaN(parsed.getTime()) ? 0 : parsed.getTime();
+}
+
+/**
+ * ============================================================================
+ * CARTÃO COMPARTILHADO POR LINK (sem login)
+ * ============================================================================
+ * Quem está com o cartão (ou ADMIN/SUPERVISOR) gera um link cartao.html#c=<token>.
+ * Quem recebe vê só o cartão: número, bairro, tipo, limite, vizinhos, quadras e a lista de
+ * prédios (nome e endereço). Nada de dirigente, histórico, interfone ou casas do interior.
+ *
+ * Token = "<numero>.<expiração em segundos, base 36>.<HMAC-SHA256 truncado>", assinado com a
+ * ScriptProperty SEGREDO_LINK_CARTAO (criada sozinha no primeiro uso). Fica no #hash da URL,
+ * então não vai para logs de servidor nem para o Referer.
+ * - Validade: LINK_CARTAO_DIAS (ScriptProperty, padrão 30 dias).
+ * - Território inativado: o link para de funcionar.
+ * - Revogar TODOS os links já enviados: rodar revogarLinksCartao() no editor.
+ */
+const LINK_CARTAO_DIAS_PADRAO = 30;
+const LINK_CARTAO_PUBLICO_LIMITE_MIN = 120;   // aberturas por minuto (todas as pessoas juntas)
+const TAMANHO_ASSINATURA_LINK = 22;           // 22 caracteres base64url ≈ 132 bits
+
+function obterSegredoLinkCartao() {
+  const props = PropertiesService.getScriptProperties();
+  let segredo = props.getProperty("SEGREDO_LINK_CARTAO");
+  if (segredo) return segredo;
+  const lock = LockService.getScriptLock();
+  const travou = lock.tryLock(5000);
+  try {
+    segredo = props.getProperty("SEGREDO_LINK_CARTAO");
+    if (!segredo) {
+      segredo = Utilities.getUuid() + Utilities.getUuid();
+      props.setProperty("SEGREDO_LINK_CARTAO", segredo);
+    }
+    return segredo;
+  } finally {
+    if (travou) lock.releaseLock();
+  }
+}
+
+/** Invalida todos os links de cartão já compartilhados (troca o segredo). Rodar no editor. */
+function revogarLinksCartao() {
+  PropertiesService.getScriptProperties().setProperty("SEGREDO_LINK_CARTAO", Utilities.getUuid() + Utilities.getUuid());
+  registrarAuditoria("LINK_CARTAO_REVOGADOS", "Sistema", "-", "-", "SUCESSO", "Todos os links de cartão compartilhados foram invalidados");
+}
+
+function assinarLinkCartao(num, expiraEmSegBase36) {
+  const bytes = Utilities.computeHmacSha256Signature("cartao|" + num + "|" + expiraEmSegBase36, obterSegredoLinkCartao());
+  return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, "").slice(0, TAMANHO_ASSINATURA_LINK);
+}
+
+/** Devolve o número do território se o token for autêntico e estiver no prazo; senão "". */
+function validarTokenLinkCartao(token) {
+  const m = /^(\d{1,4})\.([0-9a-z]{1,10})\.([A-Za-z0-9_-]{22})$/.exec(String(token || "").trim());
+  if (!m) return "";
+  const num = normalizarNumeroTerritorio(m[1]);
+  if (!num) return "";
+  if (!compararSeguro(assinarLinkCartao(num, m[2]), m[3])) return "";
+  const expiraEmMs = parseInt(m[2], 36) * 1000;
+  if (!isFinite(expiraEmMs) || Date.now() > expiraEmMs) return "";
+  return num;
+}
+
+/** Rota territorios/compartilhar (com login). */
+function gerarLinkCartaoCompartilhado(usuario, payload) {
+  const num = normalizarNumeroTerritorio(payload && payload.numeroTerritorio);
+  if (!num) return respostaJson({ sucesso: false, codigo: 400, erro: "Número de território inválido." });
+
+  const territorio = listarTodosTerritoriosConsolidados(usuario).find(t => String(t.numero) === num);
+  if (!territorio || territorio.statusReal === "INATIVO") {
+    return respostaJson({ sucesso: false, codigo: 404, erro: "Território não encontrado ou inativo." });
+  }
+  if (!temPermissao(usuario, "territorios.compartilhar") && !territorio.emMinhaPosse) {
+    return respostaJson({
+      sucesso: false,
+      codigo: 403,
+      erro: "Apenas o dirigente que está com o cartão (ou um Supervisor/Administrador) pode compartilhar o link."
+    });
+  }
+
+  const dias = Math.min(Math.max(Number(lerPropriedade("LINK_CARTAO_DIAS", LINK_CARTAO_DIAS_PADRAO)) || LINK_CARTAO_DIAS_PADRAO, 1), 365);
+  const expiraEmSeg = Math.floor(Date.now() / 1000) + dias * 86400;
+  const exp36 = expiraEmSeg.toString(36);
+  const token = num + "." + exp36 + "." + assinarLinkCartao(num, exp36);
+  registrarAuditoria("LINK_CARTAO_GERADO", usuario.nome, usuario.email, num, "SUCESSO", `Link do cartão válido por ${dias} dia(s)`);
+  return respostaJson({ sucesso: true, token: token, expiraEm: expiraEmSeg * 1000, dias: dias });
+}
+
+/** Rota publico/cartao (SEM login): só o necessário para desenhar o cartão. */
+function responderCartaoPublico(payload) {
+  if (!consumirCota("CARTAO_PUBLICO", LINK_CARTAO_PUBLICO_LIMITE_MIN, 60)) {
+    return respostaJson({ sucesso: false, codigo: 429, erro: "Muitos acessos agora. Tente de novo em um minuto." });
+  }
+  const num = validarTokenLinkCartao(payload && payload.token);
+  if (!num) {
+    registrarAuditoriaLimitada("LINK_CARTAO_INVALIDO", 600, "LINK_CARTAO_INVALIDO", "-", "-", "-", "NEGADO", "Link de cartão inválido ou vencido");
+    return respostaJson({ sucesso: false, codigo: 403, erro: "Este link é inválido ou já venceu. Peça um link novo ao dirigente." });
+  }
+
+  const base = obterBaseTerritorios(false);
+  const t = base.territorios.find(item => String(item._chave) === num);
+  if (!t || t.statusReal === "INATIVO" || !t.wkt) {
+    return respostaJson({ sucesso: false, codigo: 404, erro: "Este cartão não está mais disponível." });
+  }
+
+  // Vizinhos: só número e polígono, dos que tocam a área ao redor do cartão
+  const limites = extrairLimitesWkt(t.wkt);
+  const vizinhos = [];
+  if (limites) {
+    const padLat = (limites.maxLat - limites.minLat) * 0.6;
+    const padLng = (limites.maxLng - limites.minLng) * 0.6;
+    for (const outro of base.territorios) {
+      if (outro._chave === t._chave || outro.statusReal === "INATIVO" || !outro.wkt) continue;
+      const l = extrairLimitesWkt(outro.wkt);
+      if (!l) continue;
+      const cruza = l.minLat <= limites.maxLat + padLat && l.maxLat >= limites.minLat - padLat &&
+        l.minLng <= limites.maxLng + padLng && l.maxLng >= limites.minLng - padLng;
+      if (cruza) vizinhos.push({ numero: outro.numero, wkt: outro.wkt });
+    }
+  }
+
+  const progresso = obterProgressoCampo(false, base);
+  const predios = ((progresso && progresso.predios) || {})[num] || [];
+  return respostaJson({
+    sucesso: true,
+    cartao: {
+      numero: t.numero,
+      bairro: t.bairro,
+      tipo: t.tipo,
+      wkt: t.wkt,
+      predios: predios.map(p => ({
+        nomeEdificio: p.nomeEdificio,
+        endereco: p.endereco,
+        latitude: p.latitude,
+        longitude: p.longitude
+      }))
+    },
+    vizinhos: vizinhos
+  });
 }
 
 function erroMetodoNaoPermitido() {

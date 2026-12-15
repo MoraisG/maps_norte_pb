@@ -33,7 +33,7 @@ const MapaTerritorios = {
   CHAVE_ESRI: "",
   FALHAS_SATELITE_PARA_DESISTIR: 4,
   ZOOM_MIN_DETALHES: 15,          // quadras numeradas e pinos de prédios só a partir deste zoom
-  VERSAO_QUADRAS_GEO: 33,         // manter igual à VERSAO de sw.js (vale também para vias.geojson)
+  VERSAO_QUADRAS_GEO: 34,         // manter igual à VERSAO de sw.js (vale também para vias.geojson)
   ZOOM_MIN_NOMES_VIAS: 14,        // nomes das estradas no cartão rural só a partir deste zoom
   ZOOM_MIN_NOMES_VIAS_URBANO: 16, // nomes das ruas no cartão urbano e no mapa geral (spec 09)
   TAMANHO_CELULA_VIAS_M: 500,     // células do índice espacial das vias (spec 09)
@@ -1328,6 +1328,13 @@ const MapaTerritorios = {
         : `<button data-acao="inativar-territorio" data-num="${Number(t.numero)}" class="px-3 py-1.5 rounded-full text-xs font-semibold text-[#b3261e] hover:bg-[#fce8e6] transition">Inativar</button>`}</div>`;
     }
 
+    // Link público do cartão: quem está com ele, Supervisor ou Administrador
+    const btnCompartilhar = document.getElementById("btn-compartilhar-cartao");
+    if (btnCompartilhar) {
+      const podeCompartilhar = t.statusReal !== "INATIVO" && (t.emMinhaPosse || App.pode("territorios.compartilhar"));
+      btnCompartilhar.classList.toggle("hidden", !podeCompartilhar);
+    }
+
     modal.classList.remove("hidden");
     modal.classList.add("flex");
 
@@ -1798,7 +1805,12 @@ const MapaTerritorios = {
   cartaoMap: null,
   _rotulosCartao: [],
 
-  abrirCartaoImpressao(numero) {
+  /**
+   * opcoes.linkQr: endereço do QR (padrão: link direto do app, que exige login).
+   * opcoes.textoQr: legenda sob o QR. Usado pela página pública cartao.html.
+   */
+  abrirCartaoImpressao(numero, opcoes) {
+    const op = opcoes || {};
     const t = App.territorios.find(item => Number(item.numero) === Number(numero));
     const geometria = this.obterGeometrias().itens.get(Number(numero));
     const overlay = document.getElementById("cartao-impressao");
@@ -1817,10 +1829,12 @@ const MapaTerritorios = {
     // QR com o link direto do cartão (abre o app, que exige login, já neste território)
     const qrEl = document.getElementById("cartao-qr");
     qrEl.innerHTML = "";
+    const textoQrEl = document.getElementById("cartao-qr-texto");
+    if (textoQrEl) textoQrEl.textContent = op.textoQr || "Abrir no app";
     if (typeof qrcode === "function") {
       try {
         const qr = qrcode(0, "M");
-        qr.addData(`${location.origin}${location.pathname}#t=${num}`);
+        qr.addData(op.linkQr || `${location.origin}${location.pathname}#t=${num}`);
         qr.make();
         qrEl.innerHTML = qr.createSvgTag({ cellSize: 2, margin: 0, scalable: true });
       } catch (e) {}

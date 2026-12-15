@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#475569" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self' https://script.google.com https://script.googleusercontent.com; object-src 'none'; base-uri 'self'; form-action 'none'; upgrade-insecure-requests;" />
+  <!-- O token do link fica no #hash; mesmo assim, nada de Referer para fora -->
+  <meta name="referrer" content="no-referrer" />
+  <meta name="robots" content="noindex, nofollow" />
+  <script src="js/frame-guard.js?v=34"></script>
+  <title>Cartão de território — Congregação Norte</title>
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+  <link rel="stylesheet" href="vendor/leaflet-1.9.4/leaflet.css" />
+  <link rel="stylesheet" href="css/styles.css?v=34" />
+  <script src="vendor/leaflet-1.9.4/leaflet.js"></script>
+  <script src="vendor/qrcode-generator-1.4.4/qrcode.js"></script>
+</head>
+<body class="cartao-publico">
+
+  <!-- Enquanto carrega, ou se o link for inválido -->
+  <main id="cartao-publico-aviso" class="cartao-publico-aviso" role="status">
+    <p id="cartao-publico-msg">Carregando o cartão…</p>
+  </main>
+
+  <!-- ==================================================================== -->
+  <!-- CARTÃO (mesma estrutura do cartão de impressão do app; js/map.js)     -->
+  <!-- ==================================================================== -->
+  <div id="cartao-impressao" class="hidden">
+    <div class="cartao-barra">
+      <p id="cartao-publico-validade">Cartão compartilhado — somente leitura.</p>
+      <div>
+        <button type="button" id="btn-cartao-imprimir" class="cartao-btn cartao-btn-primario">Imprimir / PDF</button>
+      </div>
+    </div>
+    <div class="cartao-folha">
+      <header class="cartao-cartela">
+        <div>
+          <p class="cartao-congregacao">Congregação Norte — Cartão de território</p>
+          <h1 id="cartao-titulo">Território</h1>
+          <p id="cartao-subtitulo"></p>
+        </div>
+        <div class="cartao-qr-bloco">
+          <div id="cartao-qr"></div>
+          <span id="cartao-qr-texto">Abrir este cartão</span>
+        </div>
+      </header>
+      <div class="cartao-corpo">
+        <div id="cartao-mapa"></div>
+        <aside class="cartao-lateral">
+          <h2>Legenda</h2>
+          <ul class="cartao-legenda">
+            <li><span class="cartao-amostra cartao-amostra-limite"></span>Limite do território</li>
+            <li><span class="cartao-amostra cartao-amostra-quadra"></span>Quadra (número no centro)</li>
+            <li><span class="cartao-amostra cartao-amostra-vizinho"></span>Território vizinho</li>
+            <li><span class="cartao-predio-num">1</span>Prédio (ver lista)</li>
+          </ul>
+          <h2>Prédios</h2>
+          <ol id="cartao-predios"></ol>
+        </aside>
+      </div>
+      <footer class="cartao-rodape">
+        <span id="cartao-data"></span>
+        <span>Favor manter este cartão no envelope. Não o suje, marque ou dobre.</span>
+      </footer>
+    </div>
+  </div>
+
+  <script src="js/geo.js?v=34"></script>
+  <script src="js/utils.js?v=34"></script>
+  <script src="js/api.js?v=34"></script>
+  <script src="js/map.js?v=34"></script>
+  <script src="js/cartao-publico.js?v=34"></script>
+</body>
+</html>

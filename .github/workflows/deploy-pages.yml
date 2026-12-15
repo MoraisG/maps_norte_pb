@@ -37,7 +37,7 @@ jobs:
       - name: Montar site
         run: |
           mkdir -p _site
-          cp -r index.html manifest.json sw.js CNAME *.geojson assets css js vendor _site/
+          cp -r index.html cartao.html manifest.json sw.js CNAME *.geojson assets css js vendor _site/
           ls -R _site | head -50
 
       - name: Configurar Pages

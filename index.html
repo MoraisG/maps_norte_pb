@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; font-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://server.arcgisonline.com https://ibasemaps-api.arcgis.com https://static-map-tiles-api.arcgis.com https://*.googleusercontent.com; connect-src 'self' https://script.google.com https://script.googleusercontent.com https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests;" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <script src="js/frame-guard.js?v=33"></script>
+  <script src="js/frame-guard.js?v=34"></script>
   <title>Territórios Norte PB — Gestão e Mapas</title>
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
@@ -18,14 +18,14 @@
   <link rel="preload" href="assets/fonts/inter-latin-var.woff2" as="font" type="font/woff2" crossorigin />
 
   <!-- Tailwind CSS (compilado localmente) & Leaflet GIS (hospedado no próprio site) -->
-  <link rel="stylesheet" href="css/tailwind.css?v=33" />
+  <link rel="stylesheet" href="css/tailwind.css?v=34" />
   <link rel="stylesheet" href="vendor/leaflet-1.9.4/leaflet.css" />
   <script src="vendor/leaflet-1.9.4/leaflet.js"></script>
   <script src="vendor/qrcode-generator-1.4.4/qrcode.js"></script>
 
   <!-- Google Identity Services (OAuth2 / OIDC Real) -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
-  <link rel="stylesheet" href="css/styles.css?v=33" />
+  <link rel="stylesheet" href="css/styles.css?v=34" />
   <!-- Hachura dos territórios ocupados (precisa estar no documento para achar o <pattern> do fim da página) -->
   <style>
     path.poligono-hachura-ocupado { fill: url(#padrao-hachura-ocupado); fill-opacity: 1; }
@@ -615,6 +615,9 @@
         <!-- Rodapé da Modal -->
         <div class="shrink-0 px-4 sm:px-5 py-3 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
           <div id="modal-mapa-acoes" class="flex-1 min-w-0 flex items-center"></div>
+          <button id="btn-compartilhar-cartao" type="button" data-acao="cartao-compartilhar" class="hidden px-3.5 py-2 rounded-full border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition whitespace-nowrap" title="Link para ver o cartão sem login (somente leitura)">
+            Compartilhar link
+          </button>
           <button type="button" data-acao="cartao-abrir" class="px-3.5 py-2 rounded-full border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition whitespace-nowrap" title="Versão para impressão (A5 paisagem) com QR">
             Imprimir cartão
           </button>
@@ -669,7 +672,7 @@
         </div>
         <div class="cartao-qr-bloco">
           <div id="cartao-qr"></div>
-          <span>Abrir no app</span>
+          <span id="cartao-qr-texto">Abrir no app</span>
         </div>
       </header>
       <div class="cartao-corpo">
@@ -710,14 +713,14 @@
   </svg>
 
   <!-- Scripts Modulares da Aplicação -->
-  <script src="js/geo.js?v=33"></script>
-  <script src="js/utils.js?v=33"></script>
-  <script src="js/api.js?v=33"></script>
-  <script src="js/armazenamento.js?v=33"></script>
-  <script src="js/fila.js?v=33"></script>
-  <script src="js/modal-predios.js?v=33"></script>
-  <script src="js/map.js?v=33"></script>
-  <script src="js/instalacao.js?v=33"></script>
-  <script src="js/app.js?v=33"></script>
+  <script src="js/geo.js?v=34"></script>
+  <script src="js/utils.js?v=34"></script>
+  <script src="js/api.js?v=34"></script>
+  <script src="js/armazenamento.js?v=34"></script>
+  <script src="js/fila.js?v=34"></script>
+  <script src="js/modal-predios.js?v=34"></script>
+  <script src="js/map.js?v=34"></script>
+  <script src="js/instalacao.js?v=34"></script>
+  <script src="js/app.js?v=34"></script>
 </body>
 </html>

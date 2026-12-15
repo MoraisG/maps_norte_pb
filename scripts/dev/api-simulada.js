@@ -21,8 +21,8 @@
   const PERMISSOES_POR_PERFIL = {
     ADMIN: ["gestao.visualizar", "territorios.devolverAlheio", "territorios.foraDaFila", "territorios.designar", "progresso.alheio",
       "pontos.verEnderecos", "pontos.importar", "predios.revisar", "auditoria.territorios", "auditoria.completa",
-      "usuarios.verEmail", "usuarios.gerenciar", "lembretes.disparar", "territorios.inativar"],
-    SUPERVISOR: ["gestao.visualizar", "territorios.devolverAlheio", "auditoria.territorios"],
+      "usuarios.verEmail", "usuarios.gerenciar", "lembretes.disparar", "territorios.inativar", "territorios.compartilhar"],
+    SUPERVISOR: ["gestao.visualizar", "territorios.devolverAlheio", "territorios.compartilhar", "auditoria.territorios"],
     PUBLICADOR: []
   };
   const pode = acao => PERMISSOES_POR_PERFIL[perfil].indexOf(acao) >= 0;
@@ -32,6 +32,7 @@
   // Mesma regra do gerador de quadras: territórios acima de 60 ha são tratados como rurais
   const RURAIS = new Set([18, 20, 21, 22, 23, 29, 30, 46, 50, 54, 55, 57, 58, 59, 60, 61, 68, 69, 90, 94, 97, 98]);
   const DIAS_RECENTE = 120;
+  const ASSINATURA_SIMULADA = "SIMULADO_LOCAL_0000000";   // 22 caracteres, como a assinatura real
 
   let territorios = null;      // estado em memória
   let configLocal = {};        // scripts/dev/config.local.json (chave de mapas), se existir
@@ -392,6 +393,14 @@
       return { mensagem: `Território ${t.numero} (${t.bairro}) transferido de ${anterior} para ${nome}. Início do trabalho mantido em ${Utils.formatarDataBr(t.ultimaData)}.` };
     },
     "admin/auditoria": () => ({ logs: copiar(auditoria) }),
+    // Link público do cartão (simulação): mesma forma do token real, assinatura fixa
+    "territorios/compartilhar": p => {
+      const t = acharTerritorio(p.numeroTerritorio);
+      if (t.statusReal === "INATIVO") throw erro(404, "Território não encontrado ou inativo.");
+      if (!t.emMinhaPosse && !pode("territorios.compartilhar")) throw erro(403, "Apenas o dirigente que está com o cartão (ou um Supervisor/Administrador) pode compartilhar o link.");
+      const expiraEmSeg = Math.floor(Date.now() / 1000) + 30 * 86400;
+      return { token: `${t.numero}.${expiraEmSeg.toString(36)}.${ASSINATURA_SIMULADA}`, expiraEm: expiraEmSeg * 1000, dias: 30 };
+    },
     // Spec 03 (simulação): mesmo contrato do backend
     "admin/territorios/inativar": p => {
       const t = acharTerritorio(p.numeroTerritorio);
@@ -417,6 +426,23 @@
     },
     "admin/usuarios/salvar": () => ({ mensagem: "Simulação: o usuário não foi gravado (modo local)." }),
     "admin/lembretes/disparar": () => ({ mensagem: "Simulação: nenhum e-mail foi enviado (modo local)." })
+  };
+
+  // ---- Página pública do cartão (cartao.html): rota publico/cartao, sem login ----
+  ApiClient._postar = async function (corpo) {
+    const p = JSON.parse(corpo);
+    if (p.rota !== "publico/cartao") throw new Error("Modo local: chamadas ao servidor real estão desligadas.");
+    await carregar();
+    const partes = String(p.token || "").split(".");
+    if (partes.length !== 3 || partes[2] !== ASSINATURA_SIMULADA) return { sucesso: false, codigo: 403, erro: "Este link é inválido ou já venceu. Peça um link novo ao dirigente." };
+    const t = territorios.find(x => x.numero === Number(partes[0]));
+    if (!t || t.statusReal === "INATIVO") return { sucesso: false, codigo: 404, erro: "Este cartão não está mais disponível." };
+    const vizinhos = territorios.filter(x => x !== t).map(x => ({ numero: x.numero, wkt: x.wkt }));
+    return {
+      sucesso: true,
+      cartao: { numero: t.numero, bairro: t.bairro, tipo: t.tipo, wkt: t.wkt, predios: t.predios.map(pr => ({ nomeEdificio: pr.nomeEdificio, endereco: pr.endereco, latitude: pr.latitude, longitude: pr.longitude })) },
+      vizinhos: vizinhos
+    };
   };
 
   // ---- Troca do cliente real pelo simulado ----

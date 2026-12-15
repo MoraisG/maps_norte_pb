@@ -125,7 +125,7 @@ const U = {
   }
   assert.ok(!t.temPermissao(null, "gestao.visualizar"));
   assert.deepStrictEqual(JSON.parse(JSON.stringify(t.usuarioPublico(Object.assign({ id: "USR-4", status: "ATIVO" }, U.sup)).permissoes)),
-    ["gestao.visualizar", "territorios.devolverAlheio", "auditoria.territorios"]);
+    ["gestao.visualizar", "territorios.devolverAlheio", "territorios.compartilhar", "auditoria.territorios"]);
   const desligado = criarAmbiente({ SUPERVISOR_PODE_DEVOLVER_ALHEIO: "false" });
   assert.ok(!desligado.t.temPermissao(U.sup, "territorios.devolverAlheio"), "ScriptProperty desliga a devolução alheia");
   assert.ok(desligado.t.temPermissao(U.admin, "territorios.devolverAlheio"));
