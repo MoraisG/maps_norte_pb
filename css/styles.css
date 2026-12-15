@@ -551,6 +551,66 @@ body {
   }
 }
 
+/* ==========================================================================
+   Página pública do cartão (cartao.html): mesma folha, adaptada à tela do celular
+   ========================================================================== */
+body.cartao-publico {
+  margin: 0;
+  background: #475569;
+  font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+body.cartao-publico .hidden {
+  display: none !important;
+}
+.cartao-publico-aviso {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  color: #ffffff;
+  font-size: 15px;
+  text-align: center;
+}
+@media screen and (max-width: 760px) {
+  body.cartao-publico #cartao-impressao {
+    padding: 8px;
+  }
+  body.cartao-publico .cartao-folha {
+    width: 100%;
+    height: auto;
+    padding: 10px;
+    gap: 8px;
+  }
+  body.cartao-publico .cartao-cartela h1 {
+    font-size: 22px;
+  }
+  body.cartao-publico .cartao-corpo {
+    flex-direction: column;
+  }
+  body.cartao-publico #cartao-mapa {
+    flex: none;
+    height: 62vh;
+  }
+  body.cartao-publico .cartao-lateral {
+    overflow: visible;
+    font-size: 13px;
+  }
+  body.cartao-publico .cartao-lateral h2 {
+    font-size: 12px;
+  }
+  body.cartao-publico .cartao-predio-num {
+    width: 20px;
+    height: 20px;
+    font-size: 11px;
+  }
+  body.cartao-publico .cartao-rodape {
+    flex-direction: column;
+    font-size: 11px;
+  }
+}
+
 /* Fundo "Mapa claro": ladrilhos do OpenStreetMap dessaturados, para os territórios se destacarem */
 .ladrilhos-claros {
   filter: grayscale(1) brightness(1.06) contrast(0.92);

@@ -91,7 +91,7 @@ const servidor = http.createServer((req, res) => {
 
   fs.readFile(absoluto, (erro, dados) => {
     if (erro) return responder(res, 404, "Não encontrado: " + caminho);
-    if (relativo === "index.html") {
+    if (relativo === "index.html" || relativo === "cartao.html") {
       try {
         return responder(res, 200, injetarSimulador(dados.toString("utf8")), TIPOS[".html"]);
       } catch (e) {
